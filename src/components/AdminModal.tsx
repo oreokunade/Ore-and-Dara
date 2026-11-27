@@ -188,6 +188,21 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
     return { total, used, unused, shared, available };
   }, [codes, creatorFilter, role]);
 
+  const sortCodesAvailableFirst = (list: InviteCode[]) => {
+    return [...list].sort((a, b) => {
+      const getStatusPriority = (c: InviteCode) => {
+        if (!c.is_used && !c.is_shared) return 0; // Available first
+        if (!c.is_used && c.is_shared) return 1;  // Shared second
+        return 2;                                  // Used last
+      };
+      const priorityDiff = getStatusPriority(a) - getStatusPriority(b);
+      if (priorityDiff !== 0) return priorityDiff;
+      const timeDiff = new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime();
+      if (timeDiff !== 0) return timeDiff;
+      return (a.code || '').localeCompare(b.code || '');
+    });
+  };
+
   const filteredCodes = useMemo(() => {
     let result = codes;
     if (['ore', 'dara'].includes(role || '') && creatorFilter !== 'all') {
@@ -197,11 +212,10 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
       result = result.filter(c => !c.is_used && !c.is_shared);
     } else if (codeStatusFilter === 'shared') {
       result = result.filter(c => !c.is_used && c.is_shared);
-
     } else if (codeStatusFilter === 'used') {
       result = result.filter(c => c.is_used);
     }
-    return result;
+    return sortCodesAvailableFirst(result);
   }, [codes, creatorFilter, role, codeStatusFilter]);
 
   const [reservationFilter, setReservationFilter] = useState<'all' | 'active' | 'paid' | 'expired'>('all');
@@ -1376,7 +1390,7 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
                             const XLSX = await import('xlsx');
                             const wb = XLSX.utils.book_new();
                             
-                            const formatData = (data: typeof codes) => data.map(c => ({
+                            const formatData = (data: typeof codes) => sortCodesAvailableFirst(data).map(c => ({
                               'Code': c.code,
                               'Status': c.is_used ? 'Used' : c.is_shared ? 'Shared' : 'Available',
                               'Used By': c.used_by || '',

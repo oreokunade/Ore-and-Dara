@@ -986,10 +986,21 @@ export async function exportInviteCodesCsv(filterByRole?: string): Promise<void>
     return;
   }
 
+  const sortedCodes = [...codes].sort((a, b) => {
+    const getStatusPriority = (c: InviteCode) => {
+      if (!c.is_used && !c.is_shared) return 0;
+      if (!c.is_used && c.is_shared) return 1;
+      return 2;
+    };
+    const priorityDiff = getStatusPriority(a) - getStatusPriority(b);
+    if (priorityDiff !== 0) return priorityDiff;
+    return new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime();
+  });
+
   const headers = ['Code', 'Status', 'Used By', 'Created At'];
-  const rows = codes.map(c => [
+  const rows = sortedCodes.map(c => [
     c.code,
-    c.is_used ? 'Used' : 'Available',
+    c.is_used ? 'Used' : c.is_shared ? 'Shared' : 'Available',
     sanitizeCsvCell(c.used_by || ''),
     new Date(c.created_at).toLocaleString()
   ]);
