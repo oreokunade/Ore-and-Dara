@@ -153,7 +153,7 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
     }
   }, [isCoordinator, isFamilyAdmin, activeTab]);
 
-  // Pre-fetch & normalize both invitation posters as soon as dashboard opens (so Android share is 100% instant with zero gesture expiry)
+  // Pre-fetch & normalize both invitation posters in background (deferred on mount so dashboard loads fast, immediate when share modal opens)
   useEffect(() => {
     if (!isOpen) return;
     let cancelled = false;
@@ -167,7 +167,6 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
         const ext = mimeType.includes('jpeg') || mimeType.includes('jpg') ? 'jpg' : 'png';
         const fileName = tier === 'familyVip' ? `Ore_and_Dara_VIP_Invitation.${ext}` : `Ore_and_Dara_Invitation.${ext}`;
         const file = new File([rawBlob], fileName, { type: mimeType });
-        // Cache File immediately so native share works even while PNG conversion finishes
         if (!cancelled) {
           preparedPostersRef.current[tier] = { url, file, pngBlob: rawBlob };
         }
@@ -180,11 +179,20 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
       }
     };
 
-    preloadTier('general', invitationPosters.generalUrl);
-    preloadTier('familyVip', invitationPosters.familyVipUrl);
+    const runPreload = () => {
+      preloadTier('general', invitationPosters.generalUrl);
+      preloadTier('familyVip', invitationPosters.familyVipUrl);
+    };
 
+    if (sharingCode) {
+      runPreload();
+      return () => { cancelled = true; };
+    }
+
+    const timer = setTimeout(runPreload, 1500);
     return () => {
       cancelled = true;
+      clearTimeout(timer);
     };
   }, [isOpen, sharingCode, invitationPosters.generalUrl, invitationPosters.familyVipUrl]);
 
@@ -245,14 +253,17 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
       setIsLoading(true);
       const load = async () => {
         try {
-          const mergedRoles = await getMergedAdminRoles();
-          setRolesList(mergedRoles);
-          onAdminRolesChange?.(mergedRoles);
-
-          const matchedRole = mergedRoles.find(r => r.role.toLowerCase() === (role || '').toLowerCase());
+          // Use already-loaded roles immediately so we don't block data fetching on an extra sequential round-trip
+          const matchedRole = rolesList.find(r => r.role.toLowerCase() === (role || '').toLowerCase());
           const effectiveAccess = matchedRole?.accessPoint || (['ore', 'dara'].includes((role || '').toLowerCase()) ? 'super' : 'family');
           const effectiveSuper = effectiveAccess === 'super' || Boolean(matchedRole?.isMaster) || ['ore', 'dara'].includes((role || '').toLowerCase());
           const effectiveCoordinator = effectiveAccess === 'coordinator';
+
+          // Refresh cloud roles in parallel in background
+          getMergedAdminRoles().then(mergedRoles => {
+            setRolesList(mergedRoles);
+            onAdminRolesChange?.(mergedRoles);
+          }).catch(() => {});
 
           if (effectiveSuper) {
             const [loadedRsvps, loadedPledges, loadedCodes, loadedItems, loadedReservations, loadedPosters] = await Promise.all([
@@ -1268,11 +1279,12 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
 
   return (
     <div 
-      className="fixed inset-0 z-50 h-[100dvh] w-full bg-brand-ivory flex flex-col font-sans overflow-hidden"
+      className="fixed inset-0 z-50 h-[100dvh] w-full bg-brand-ivory flex flex-col font-sans overflow-y-auto sm:overflow-hidden"
       role="dialog"
       aria-modal="true"
       tabIndex={-1}
       data-lenis-prevent="true"
+      style={{ WebkitOverflowScrolling: 'touch' }}
       onKeyDown={(e) => {
         if (e.key === 'Escape') onClose();
       }}
@@ -1412,7 +1424,7 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
       </div>
 
       {/* Content Area */}
-      <div className="flex-1 min-h-0 overflow-y-auto bg-brand-ivory p-3 sm:p-8 lg:p-12" style={{ WebkitOverflowScrolling: 'touch' }} data-lenis-prevent="true">
+      <div className="sm:flex-1 sm:min-h-0 sm:overflow-y-auto bg-brand-ivory p-3.5 sm:p-8 lg:p-12 pb-20 sm:pb-12" style={{ WebkitOverflowScrolling: 'touch' }} data-lenis-prevent="true">
         <div className="max-w-7xl mx-auto">
           {isLoading ? (
             <div className="flex flex-col items-center justify-center py-24 gap-4">
@@ -1420,15 +1432,9 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
               <p className="text-sm text-brand-muted font-sans tracking-wider uppercase">Loading dashboard…</p>
             </div>
           ) : (
-          <AnimatePresence mode="wait">
+          <div>
             {activeTab === 'rsvps' && (
-              <motion.div
-                key="rsvps"
-                initial={{ opacity: 0, y: 10 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -10 }}
-                className="space-y-8"
-              >
+              <div className="space-y-8">
                 {/* RSVP Stats */}
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 sm:gap-5">
                   <button
@@ -1649,7 +1655,7 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
                     </button>
                   </div>
 
-                  <div className="overflow-x-auto min-h-[400px]" data-lenis-prevent="true">
+                  <div className="overflow-x-auto touch-pan-x touch-pan-y min-h-[300px]" data-lenis-prevent="true">
                     <table className="w-full text-left border-collapse">
                       <thead>
                         <tr className="bg-brand-cream/30 text-xs uppercase tracking-widest font-sans text-brand-muted border-b border-brand-sand/30">
@@ -1779,17 +1785,11 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
                     </table>
                   </div>
                 </div>
-              </motion.div>
+              </div>
             )}
 
             {activeTab === 'gifts' && (
-              <motion.div
-                key="gifts"
-                initial={{ opacity: 0, y: 10 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -10 }}
-                className="space-y-8"
-              >
+              <div className="space-y-8">
                 {/* Gift Stats */}
                 <div className="grid grid-cols-2 gap-3 sm:gap-6">
                   <div className="bg-white p-4 sm:p-6 rounded-2xl sm:rounded-3xl shadow-sm flex flex-col sm:flex-row items-start sm:items-center gap-3 sm:gap-5">
@@ -1825,7 +1825,7 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
                       <Download className="w-4 h-4" /> Export CSV
                     </button>
                   </div>
-                  <div className="overflow-x-auto min-h-[400px]" data-lenis-prevent="true">
+                  <div className="overflow-x-auto touch-pan-x touch-pan-y min-h-[300px]" data-lenis-prevent="true">
                     <table className="w-full text-left border-collapse">
                       <thead>
                         <tr className="bg-brand-cream/30 text-xs uppercase tracking-widest font-sans text-brand-muted border-b border-brand-sand/30">
@@ -1889,17 +1889,11 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
                     </table>
                   </div>
                 </div>
-              </motion.div>
+              </div>
             )}
 
             {activeTab === 'codes' && (
-              <motion.div
-                key="codes"
-                initial={{ opacity: 0, y: 10 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -10 }}
-                className="space-y-8"
-              >
+              <div className="space-y-8">
                 {/* Codes Action */}
                 <div className="bg-white p-8 rounded-3xl shadow-sm flex flex-col sm:flex-row items-center justify-between gap-6">
                   <div>
@@ -2088,7 +2082,7 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
                       </div>
                     )}
                   </div>
-                  <div className="overflow-x-auto min-h-[400px]" data-lenis-prevent="true">
+                  <div className="overflow-x-auto touch-pan-x touch-pan-y min-h-[300px]" data-lenis-prevent="true">
                     <table className="w-full text-left border-collapse">
                       <thead>
                         <tr className="bg-brand-cream/30 text-xs uppercase tracking-widest font-sans text-brand-muted border-b border-brand-sand/30">
@@ -2263,16 +2257,10 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
                     </table>
                   </div>
                 </div>
-              </motion.div>
+              </div>
             )}
             {activeTab === 'wishlist' && (
-              <motion.div
-                key="wishlist"
-                initial={{ opacity: 0, y: 10 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -10 }}
-                className="space-y-8"
-              >
+              <div className="space-y-8">
                 {/* Wishlist Action */}
                 <div className="bg-white p-8 rounded-3xl shadow-sm flex flex-col sm:flex-row items-center justify-between gap-6">
                   <div>
@@ -2348,7 +2336,7 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
 
                 {/* Wishlist Table */}
                 <div className="bg-white rounded-3xl shadow-sm overflow-hidden">
-                  <div className="overflow-x-auto min-h-[400px]" data-lenis-prevent="true">
+                  <div className="overflow-x-auto touch-pan-x touch-pan-y min-h-[300px]" data-lenis-prevent="true">
                     <table className="w-full text-left border-collapse">
                       <thead>
                         <tr className="bg-brand-cream/30 text-xs uppercase tracking-widest font-sans text-brand-muted border-b border-brand-sand/30">
@@ -2405,17 +2393,11 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
                     </table>
                   </div>
                 </div>
-              </motion.div>
+              </div>
             )}
 
             {activeTab === 'reservations' && (
-              <motion.div
-                key="reservations"
-                initial={{ opacity: 0, y: 10 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -10 }}
-                className="space-y-8"
-              >
+              <div className="space-y-8">
                 {/* Reservations Header */}
                 <div className="bg-white p-8 rounded-3xl shadow-sm flex flex-col sm:flex-row items-start sm:items-center justify-between gap-6">
                   <div>
@@ -2472,7 +2454,7 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
 
                 {/* Reservations Table */}
                 <div className="bg-white rounded-3xl shadow-sm overflow-hidden">
-                  <div className="overflow-x-auto min-h-[400px]" data-lenis-prevent="true">
+                  <div className="overflow-x-auto touch-pan-x touch-pan-y min-h-[300px]" data-lenis-prevent="true">
                     <table className="w-full text-left border-collapse">
                       <thead>
                         <tr className="bg-brand-cream/30 text-xs uppercase tracking-widest font-sans text-brand-muted border-b border-brand-sand/30">
@@ -2588,17 +2570,11 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
                     </table>
                   </div>
                 </div>
-              </motion.div>
+              </div>
             )}
           
             {activeTab === 'invitations' && (
-              <motion.div
-                key="invitations"
-                initial={{ opacity: 0, y: 10 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -10 }}
-                className="space-y-6 sm:space-y-8"
-              >
+              <div className="space-y-6 sm:space-y-8">
                 {/* Header / Intro */}
                 <div className="bg-white p-5 sm:p-8 rounded-2xl sm:rounded-3xl shadow-sm flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
                   <div>
@@ -3015,17 +2991,11 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
                     </div>
                   </div>
                 </div>
-              </motion.div>
+              </div>
             )}
 
             {activeTab === 'admins' && isSuperAdmin && (
-              <motion.div
-                key="admins"
-                initial={{ opacity: 0, y: 10 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -10 }}
-                className="space-y-8"
-              >
+              <div className="space-y-8">
                 {/* Header Stats */}
                 <div className="grid grid-cols-3 gap-2.5 sm:gap-4">
                   <div className="bg-white p-3 sm:p-6 rounded-2xl sm:rounded-3xl shadow-sm border border-brand-sand/30 flex flex-col sm:flex-row items-center text-center sm:text-left gap-2 sm:gap-4">
@@ -3239,9 +3209,9 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
                     </table>
                   </div>
                 </div>
-              </motion.div>
+              </div>
             )}
-</AnimatePresence>
+          </div>
           )}
         </div>
       </div>

@@ -73,38 +73,40 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
   let role = validHashes[pinHash];
 
-  // Always check cloud-stored admin config for custom roles or updated PINs
-  try {
-    const authClient = createClient(supabaseUrl, serviceRoleKey);
-    const { data: cfgRow } = await authClient
-      .from('wishlist_items')
-      .select('description')
-      .eq('id', ADMIN_CONFIG_ROW_ID)
-      .maybeSingle();
+  // Only query cloud-stored admin config if PIN is not a built-in default (or if action is verifyPin)
+  if (!role || action === 'verifyPin') {
+    try {
+      const authClient = createClient(supabaseUrl, serviceRoleKey);
+      const { data: cfgRow } = await authClient
+        .from('wishlist_items')
+        .select('description')
+        .eq('id', ADMIN_CONFIG_ROW_ID)
+        .maybeSingle();
 
-    if (cfgRow?.description) {
-      const parsed = JSON.parse(cfgRow.description);
-      const pinsMap: Record<string, string> = parsed.pins || {};
-      const customRoles: Array<{ role: string; defaultPin?: string }> = parsed.customRoles || [];
-      const removedRoles: string[] = parsed.removedRoles || [];
+      if (cfgRow?.description) {
+        const parsed = JSON.parse(cfgRow.description);
+        const pinsMap: Record<string, string> = parsed.pins || {};
+        const customRoles: Array<{ role: string; defaultPin?: string }> = parsed.customRoles || [];
+        const removedRoles: string[] = parsed.removedRoles || [];
 
-      const dynamicHashes: Record<string, string> = {};
-      for (const [r, defaultPin] of Object.entries(defaultRolePins)) {
-        if (removedRoles.includes(r)) continue;
-        const activePin = pinsMap[r] || defaultPin;
-        dynamicHashes[sha256Pin(activePin)] = r;
-      }
-      for (const cr of customRoles) {
-        if (!cr?.role || removedRoles.includes(cr.role)) continue;
-        const activePin = pinsMap[cr.role] || cr.defaultPin || '';
-        if (/^\d{4}$/.test(activePin)) {
-          dynamicHashes[sha256Pin(activePin)] = cr.role;
+        const dynamicHashes: Record<string, string> = {};
+        for (const [r, defaultPin] of Object.entries(defaultRolePins)) {
+          if (removedRoles.includes(r)) continue;
+          const activePin = pinsMap[r] || defaultPin;
+          dynamicHashes[sha256Pin(activePin)] = r;
         }
+        for (const cr of customRoles) {
+          if (!cr?.role || removedRoles.includes(cr.role)) continue;
+          const activePin = pinsMap[cr.role] || cr.defaultPin || '';
+          if (/^\d{4}$/.test(activePin)) {
+            dynamicHashes[sha256Pin(activePin)] = cr.role;
+          }
+        }
+        role = dynamicHashes[pinHash];
       }
-      role = dynamicHashes[pinHash];
+    } catch (e) {
+      console.warn('Cloud admin config auth lookup fallback to defaults:', e);
     }
-  } catch (e) {
-    console.warn('Cloud admin config auth lookup fallback to defaults:', e);
   }
 
   if (!role) {

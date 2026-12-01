@@ -1440,30 +1440,52 @@ export async function updateAdminRoleCodeLimit(roleId: string, limit: number): P
   return getMergedAdminRoles();
 }
 
-export async function getAdminMetaFromCloud(): Promise<CloudAdminMeta> {
-  try {
-    const { data, error } = await supabase
-      .from('wishlist_items')
-      .select('description')
-      .eq('id', ADMIN_META_ROW_ID)
-      .maybeSingle();
+let cachedAdminMeta: { data: CloudAdminMeta; fetchedAt: number } | null = null;
+let inflightAdminMeta: Promise<CloudAdminMeta> | null = null;
 
-    if (!error && data?.description) {
-      const parsed = JSON.parse(data.description);
-      const meta: CloudAdminMeta = {
-        checkIns: parsed.checkIns || {},
-        recipients: parsed.recipients || {},
-      };
-      try { localStorage.setItem(LOCAL_ADMIN_META_KEY, JSON.stringify(meta)); } catch {}
-      return meta;
-    }
-  } catch (err) {
-    console.warn('Could not fetch cloud admin meta, using local fallback:', err);
+export async function getAdminMetaFromCloud(forceRefresh = false): Promise<CloudAdminMeta> {
+  if (!forceRefresh && cachedAdminMeta && Date.now() - cachedAdminMeta.fetchedAt < 15000) {
+    return cachedAdminMeta.data;
   }
-  return readLocalJson(LOCAL_ADMIN_META_KEY, DEFAULT_ADMIN_META);
+  if (!forceRefresh && inflightAdminMeta) {
+    return inflightAdminMeta;
+  }
+
+  inflightAdminMeta = (async () => {
+    try {
+      const { data, error } = await supabase
+        .from('wishlist_items')
+        .select('description')
+        .eq('id', ADMIN_META_ROW_ID)
+        .maybeSingle();
+
+      if (!error && data?.description) {
+        const parsed = JSON.parse(data.description);
+        const meta: CloudAdminMeta = {
+          checkIns: parsed.checkIns || {},
+          recipients: parsed.recipients || {},
+        };
+        cachedAdminMeta = { data: meta, fetchedAt: Date.now() };
+        try { localStorage.setItem(LOCAL_ADMIN_META_KEY, JSON.stringify(meta)); } catch {}
+        return meta;
+      }
+    } catch (err) {
+      console.warn('Could not fetch cloud admin meta, using local fallback:', err);
+    }
+    const fallback = readLocalJson(LOCAL_ADMIN_META_KEY, DEFAULT_ADMIN_META);
+    cachedAdminMeta = { data: fallback, fetchedAt: Date.now() };
+    return fallback;
+  })();
+
+  try {
+    return await inflightAdminMeta;
+  } finally {
+    inflightAdminMeta = null;
+  }
 }
 
 export async function saveAdminMetaToCloud(meta: CloudAdminMeta): Promise<void> {
+  cachedAdminMeta = { data: meta, fetchedAt: Date.now() };
   try { localStorage.setItem(LOCAL_ADMIN_META_KEY, JSON.stringify(meta)); } catch {}
   const { error } = await supabase.from('wishlist_items').upsert([
     {
