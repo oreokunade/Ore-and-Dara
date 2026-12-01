@@ -25,6 +25,27 @@ interface AdminDashboardProps {
   onAdminRolesChange?: (roles: AdminRoleConfig[]) => void;
 }
 
+function dataUrlToBlob(dataUrl: string): Blob {
+  const [header, base64Data] = dataUrl.split(',');
+  const mimeMatch = header.match(/data:([^;]+);/);
+  const mime = mimeMatch ? mimeMatch[1] : 'image/png';
+  const binary = atob(base64Data);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mime });
+}
+
+async function fetchPosterBlob(url: string): Promise<Blob> {
+  if (url.startsWith('data:')) {
+    return dataUrlToBlob(url);
+  }
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.blob();
+}
+
 async function convertBlobToPng(blob: Blob): Promise<Blob> {
   if (blob.type === 'image/png') return blob;
   return new Promise((resolve) => {
@@ -132,21 +153,25 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
     }
   }, [isCoordinator, isFamilyAdmin, activeTab]);
 
-  // Pre-fetch & normalize both invitation posters as soon as the Share modal opens so Android share never loses user gesture
+  // Pre-fetch & normalize both invitation posters as soon as dashboard opens (so Android share is 100% instant with zero gesture expiry)
   useEffect(() => {
-    if (!sharingCode) return;
+    if (!isOpen) return;
     let cancelled = false;
 
     const preloadTier = async (tier: 'general' | 'familyVip', url: string) => {
       if (!url) return;
       if (preparedPostersRef.current[tier]?.url === url) return;
       try {
-        const res = await fetch(url, { mode: 'cors' });
-        const rawBlob = await res.blob();
-        const pngBlob = await convertBlobToPng(rawBlob);
-        const ext = rawBlob.type?.includes('jpeg') || rawBlob.type?.includes('jpg') ? 'jpg' : 'png';
+        const rawBlob = await fetchPosterBlob(url);
+        const mimeType = rawBlob.type && rawBlob.type.startsWith('image/') ? rawBlob.type : 'image/png';
+        const ext = mimeType.includes('jpeg') || mimeType.includes('jpg') ? 'jpg' : 'png';
         const fileName = tier === 'familyVip' ? `Ore_and_Dara_VIP_Invitation.${ext}` : `Ore_and_Dara_Invitation.${ext}`;
-        const file = new File([rawBlob], fileName, { type: rawBlob.type || 'image/png' });
+        const file = new File([rawBlob], fileName, { type: mimeType });
+        // Cache File immediately so native share works even while PNG conversion finishes
+        if (!cancelled) {
+          preparedPostersRef.current[tier] = { url, file, pngBlob: rawBlob };
+        }
+        const pngBlob = await convertBlobToPng(rawBlob);
         if (!cancelled) {
           preparedPostersRef.current[tier] = { url, file, pngBlob };
         }
@@ -161,7 +186,7 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
     return () => {
       cancelled = true;
     };
-  }, [sharingCode, invitationPosters.generalUrl, invitationPosters.familyVipUrl]);
+  }, [isOpen, sharingCode, invitationPosters.generalUrl, invitationPosters.familyVipUrl]);
 
   useEffect(() => {
     setGeneralMsgDraft(invitationPosters.generalMessage || DEFAULT_INVITATION_MESSAGES.general);
@@ -762,17 +787,31 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
     // Grab pre-cached poster media synchronously first so Android Chrome never expires user gesture!
     let cached = shouldAttachPoster ? preparedPostersRef.current[tier] : null;
     if (shouldAttachPoster && posterUrl && (!cached || cached.url !== posterUrl)) {
-      try {
-        const response = await fetch(posterUrl, { mode: 'cors' });
-        const rawBlob = await response.blob();
-        const pngBlob = await convertBlobToPng(rawBlob);
-        const ext = rawBlob.type?.includes('jpeg') || rawBlob.type?.includes('jpg') ? 'jpg' : 'png';
-        const fileName = tier === 'familyVip' ? `Ore_and_Dara_VIP_Invitation.${ext}` : `Ore_and_Dara_Invitation.${ext}`;
-        const file = new File([rawBlob], fileName, { type: rawBlob.type || 'image/png' });
-        cached = { url: posterUrl, file, pngBlob };
-        preparedPostersRef.current[tier] = cached;
-      } catch (fetchErr) {
-        console.warn('Could not load invitation poster image for sharing', fetchErr);
+      if (posterUrl.startsWith('data:')) {
+        // 100% synchronous decode — zero await before navigator.share!
+        try {
+          const rawBlob = dataUrlToBlob(posterUrl);
+          const mimeType = rawBlob.type && rawBlob.type.startsWith('image/') ? rawBlob.type : 'image/png';
+          const ext = mimeType.includes('jpeg') || mimeType.includes('jpg') ? 'jpg' : 'png';
+          const fileName = tier === 'familyVip' ? `Ore_and_Dara_VIP_Invitation.${ext}` : `Ore_and_Dara_Invitation.${ext}`;
+          const file = new File([rawBlob], fileName, { type: mimeType });
+          cached = { url: posterUrl, file, pngBlob: rawBlob };
+          preparedPostersRef.current[tier] = cached;
+        } catch (decodeErr) {
+          console.warn('Could not decode data URL poster:', decodeErr);
+        }
+      } else {
+        try {
+          const rawBlob = await fetchPosterBlob(posterUrl);
+          const mimeType = rawBlob.type && rawBlob.type.startsWith('image/') ? rawBlob.type : 'image/png';
+          const ext = mimeType.includes('jpeg') || mimeType.includes('jpg') ? 'jpg' : 'png';
+          const fileName = tier === 'familyVip' ? `Ore_and_Dara_VIP_Invitation.${ext}` : `Ore_and_Dara_Invitation.${ext}`;
+          const file = new File([rawBlob], fileName, { type: mimeType });
+          cached = { url: posterUrl, file, pngBlob: rawBlob };
+          preparedPostersRef.current[tier] = cached;
+        } catch (fetchErr) {
+          console.warn('Could not load invitation poster image for sharing', fetchErr);
+        }
       }
     }
 
@@ -783,9 +822,10 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
     const tryCopyCardAndMessage = async (): Promise<'both' | 'text' | 'none'> => {
       if (pngBlob && navigator.clipboard && navigator.clipboard.write && typeof ClipboardItem !== 'undefined') {
         try {
+          const ensuredPng = pngBlob.type === 'image/png' ? pngBlob : await convertBlobToPng(pngBlob);
           const clipboardItem = new ClipboardItem({
             'text/plain': new Blob([text], { type: 'text/plain' }),
-            'image/png': pngBlob,
+            'image/png': ensuredPng,
           });
           await navigator.clipboard.write([clipboardItem]);
           return 'both';
@@ -802,7 +842,7 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
       return fallbackCopyTextLegacy(text) ? 'text' : 'none';
     };
 
-    // Explicit "Copy Card + Message" mode
+    // Explicit "Copy" mode
     if (mode === 'copy') {
       const copyResult = await tryCopyCardAndMessage();
       if (copyResult === 'both') {
@@ -810,14 +850,11 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
         onNotify('Copied Card & Message', `${tier === 'familyVip' ? 'VIP' : 'General'} invitation card & message copied to clipboard!`);
         return;
       }
-      // On some Android WebViews that block image clipboard writes, fall back to native Android share sheet with card + text attached
+      // On Android browsers that block image clipboard writes, fall back to native Android share sheet with card + text attached
       if (shouldAttachPoster && filesArray.length > 0 && navigator.share) {
         try {
-          const shareData: ShareData = {
-            title: tier === 'familyVip' ? 'Ore & Dara VIP Wedding Invitation' : 'Ore & Dara Wedding Invitation',
-            text,
-          };
-          if (navigator.canShare && (navigator.canShare({ files: filesArray, text }) || navigator.canShare({ files: filesArray }))) {
+          const shareData: ShareData = { text };
+          if (!navigator.canShare || navigator.canShare({ files: filesArray, text }) || navigator.canShare({ files: filesArray })) {
             shareData.files = filesArray;
           }
           await navigator.share(shareData);
@@ -840,18 +877,28 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
     // Primary "Share" mode: Native Share Sheet (Android/iOS) with card + message attached AND clipboard backup
     if (navigator.share) {
       try {
-        const shareData: ShareData = {
-          title: tier === 'familyVip' ? 'Ore & Dara VIP Wedding Invitation' : 'Ore & Dara Wedding Invitation',
-          text,
-        };
-        if (filesArray.length > 0 && navigator.canShare && (navigator.canShare({ files: filesArray, text }) || navigator.canShare({ files: filesArray }))) {
-          shareData.files = filesArray;
-        }
+        const canAttachFiles =
+          shouldAttachPoster &&
+          filesArray.length > 0 &&
+          (!navigator.canShare ||
+            navigator.canShare({ files: filesArray, text }) ||
+            navigator.canShare({ files: filesArray }));
+
+        // Omit `title` when attaching files so Android Chrome + WhatsApp cleanly map image + caption text
+        const shareData: ShareData = canAttachFiles
+          ? { files: filesArray, text }
+          : { title: tier === 'familyVip' ? 'Ore & Dara VIP Wedding Invitation' : 'Ore & Dara Wedding Invitation', text };
+
         await navigator.share(shareData);
-        // Silent clipboard backup so if a target app on Android stripped the caption, the card + message are still in clipboard
+        // Silent clipboard backup so if a target app on Android stripped the caption, the text is ready to paste
         tryCopyCardAndMessage().catch(() => {});
         await markShared();
-        onNotify('Invitation Shared', `${tier === 'familyVip' ? 'VIP' : 'General'} card & message with code ${code} shared!`);
+        onNotify(
+          'Invitation Shared',
+          canAttachFiles
+            ? `${tier === 'familyVip' ? 'VIP' : 'General'} card & message with code ${code} shared!`
+            : `Invitation message with code ${code} shared!`
+        );
         return;
       } catch (e: any) {
         if (e.name === 'AbortError') {
@@ -3628,13 +3675,13 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
                         onClick={() => executeShare(sharingCode, 'general', 'share')}
                         className="flex-1 py-2 px-3 rounded-xl bg-brand-espresso text-brand-goldLight hover:bg-brand-charcoal text-xs font-sans font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
                       >
-                        <Share2 className="w-3.5 h-3.5" /> Share Card + Text
+                        <Share2 className="w-3.5 h-3.5" /> {shareIncludePicture ? 'Share Card + Text' : 'Share Text'}
                       </button>
                       <button
                         type="button"
                         onClick={() => executeShare(sharingCode, 'general', 'copy')}
                         className="py-2 px-3 rounded-xl bg-brand-sand/40 hover:bg-brand-sand text-brand-espresso text-xs font-sans font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
-                        title="Copy both invitation card image & message to clipboard"
+                        title={shareIncludePicture ? 'Copy both invitation card image & message to clipboard' : 'Copy invitation text to clipboard'}
                       >
                         <Copy className="w-3.5 h-3.5" /> Copy
                       </button>
@@ -3678,13 +3725,13 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
                         onClick={() => executeShare(sharingCode, 'familyVip', 'share')}
                         className="flex-1 py-2 px-3 rounded-xl bg-brand-goldDark text-white hover:bg-brand-espresso text-xs font-sans font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
                       >
-                        <Share2 className="w-3.5 h-3.5" /> Share VIP + Text
+                        <Share2 className="w-3.5 h-3.5" /> {shareIncludePicture ? 'Share VIP + Text' : 'Share Text'}
                       </button>
                       <button
                         type="button"
                         onClick={() => executeShare(sharingCode, 'familyVip', 'copy')}
                         className="py-2 px-3 rounded-xl bg-brand-gold/20 hover:bg-brand-gold/30 text-brand-espresso text-xs font-sans font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
-                        title="Copy both VIP card image & message to clipboard"
+                        title={shareIncludePicture ? 'Copy both VIP card image & message to clipboard' : 'Copy VIP invitation text to clipboard'}
                       >
                         <Copy className="w-3.5 h-3.5" /> Copy
                       </button>
