@@ -1,5 +1,13 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { createClient } from '@supabase/supabase-js';
+import crypto from 'crypto';
+
+const PIN_SALT = 'OreDara_Wedding_2026_Salt_';
+const ADMIN_CONFIG_ROW_ID = '00000000-0000-0000-0000-000000000002';
+
+function sha256Pin(pin: string): string {
+  return crypto.createHash('sha256').update(PIN_SALT + pin.trim()).digest('hex');
+}
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   res.setHeader('Access-Control-Allow-Credentials', 'true');
@@ -40,16 +48,65 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
   }
 
-  // Verify the PIN hash securely on the server
-  const validHashes: Record<string, string> = {
-    '8c07cfdfbe255d306247038188b8020416cdb8c97260969c13cfb06378d8cba2': 'ore', // 1999
-    '39a7cc6fbd4379686efcca59317abe6ac88f6a35af4b043faa5e977ff3c9bf19': 'dara', // 2003
-    'e13f99645f87a7c2aab8b5ae9074165318cde28e754a566087006120fca132e7': 'groomsfamily',
-    '42ff322c7b6c9b702d027adeb217b1f226a41d71a86f9a9dcfdcf38a21cf515d': 'bridesfamily',
-    'ec9de88936216680d2661d006be2e47b070650b6c8d5c177ccf7c4e13fe943d8': 'custom1964'
+  const supabaseUrl = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || 'https://rmgrhxvbxwdpctvegppb.supabase.co';
+  const anonKey = process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || 'sb_publishable_J6uMcF72NX9RctyJvc-L_A_C9KBhVa3';
+
+  // Prefer valid service role key, but if missing or invalid JWT, fallback to working anon key
+  let serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.VITE_SUPABASE_SERVICE_ROLE_KEY;
+  if (!serviceRoleKey || serviceRoleKey.startsWith('eyJ')) {
+    serviceRoleKey = anonKey;
+  }
+
+  // Verify the PIN hash securely on the server (built-in + cloud-synced custom admins & PIN overrides)
+  const defaultRolePins: Record<string, string> = {
+    ore: '1999',
+    dara: '2003',
+    groomsfamily: '1972',
+    bridesfamily: '1975',
+    custom1964: '1964',
   };
 
-  const role = validHashes[pinHash];
+  const validHashes: Record<string, string> = {};
+  for (const [r, p] of Object.entries(defaultRolePins)) {
+    validHashes[sha256Pin(p)] = r;
+  }
+
+  let role = validHashes[pinHash];
+
+  // Always check cloud-stored admin config for custom roles or updated PINs
+  try {
+    const authClient = createClient(supabaseUrl, serviceRoleKey);
+    const { data: cfgRow } = await authClient
+      .from('wishlist_items')
+      .select('description')
+      .eq('id', ADMIN_CONFIG_ROW_ID)
+      .maybeSingle();
+
+    if (cfgRow?.description) {
+      const parsed = JSON.parse(cfgRow.description);
+      const pinsMap: Record<string, string> = parsed.pins || {};
+      const customRoles: Array<{ role: string; defaultPin?: string }> = parsed.customRoles || [];
+      const removedRoles: string[] = parsed.removedRoles || [];
+
+      const dynamicHashes: Record<string, string> = {};
+      for (const [r, defaultPin] of Object.entries(defaultRolePins)) {
+        if (removedRoles.includes(r)) continue;
+        const activePin = pinsMap[r] || defaultPin;
+        dynamicHashes[sha256Pin(activePin)] = r;
+      }
+      for (const cr of customRoles) {
+        if (!cr?.role || removedRoles.includes(cr.role)) continue;
+        const activePin = pinsMap[cr.role] || cr.defaultPin || '';
+        if (/^\d{4}$/.test(activePin)) {
+          dynamicHashes[sha256Pin(activePin)] = cr.role;
+        }
+      }
+      role = dynamicHashes[pinHash];
+    }
+  } catch (e) {
+    console.warn('Cloud admin config auth lookup fallback to defaults:', e);
+  }
+
   if (!role) {
     // Record failed attempt
     if (kvUrl && kvToken) {
@@ -74,15 +131,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
   if (action === 'verifyPin') {
     return res.status(200).json({ success: true, data: { role } });
-  }
-
-  const supabaseUrl = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || 'https://rmgrhxvbxwdpctvegppb.supabase.co';
-  const anonKey = process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || 'sb_publishable_J6uMcF72NX9RctyJvc-L_A_C9KBhVa3';
-
-  // Prefer valid service role key, but if missing or invalid JWT, fallback to working anon key
-  let serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.VITE_SUPABASE_SERVICE_ROLE_KEY;
-  if (!serviceRoleKey || serviceRoleKey.startsWith('eyJ')) {
-    serviceRoleKey = anonKey;
   }
 
   const executeQuery = async (client: any) => {

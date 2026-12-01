@@ -1,5 +1,16 @@
-import { RsvpSubmission, GiftPledge, WishlistItem } from '../types';
+import { RsvpSubmission, GiftPledge, WishlistItem, AdminRoleConfig } from '../types';
 import { supabase } from './supabase';
+import { INITIAL_ADMIN_ROLES, saveCustomPin } from '../config/adminConfig';
+
+const SYSTEM_CONFIG_IDS = new Set([
+  '00000000-0000-0000-0000-000000000001', // __APP_INVITATION_POSTERS__
+  '00000000-0000-0000-0000-000000000002', // __APP_ADMIN_CONFIG__
+  '00000000-0000-0000-0000-000000000003', // __APP_ADMIN_META__
+]);
+const ADMIN_CONFIG_ROW_ID = '00000000-0000-0000-0000-000000000002';
+const ADMIN_META_ROW_ID = '00000000-0000-0000-0000-000000000003';
+const LOCAL_ADMIN_CONFIG_KEY = 'ore_dara_admin_config_v1';
+const LOCAL_ADMIN_META_KEY = 'ore_dara_admin_meta_v1';
 
 const USER_RSVP_KEY = 'ore_dara_user_active_rsvp';
 const REMINDERS_STORAGE_KEY = 'ore_dara_wedding_gift_reminders'; // We can keep reminders local for bell icon state, or fetch from DB. Let's fetch from DB.
@@ -31,9 +42,10 @@ async function adminDb(action: string, payload: any = {}) {
 // --- RSVPs ---
 
 export async function getStoredRsvps(): Promise<RsvpSubmission[]> {
-  try {
-    const data = await adminDb('getStoredRsvps');
-    return (data || []).map((row: any) => ({
+  const meta = await getAdminMetaFromCloud();
+  const mapRow = (row: any): RsvpSubmission => {
+    const checkIn = meta.checkIns[row.id];
+    return {
       id: row.id,
       firstName: row.first_name || (row.full_name ? row.full_name.split(' ')[0] : ''),
       lastName: row.last_name || (row.full_name ? row.full_name.substring(row.full_name.indexOf(' ') + 1) : ''),
@@ -41,23 +53,21 @@ export async function getStoredRsvps(): Promise<RsvpSubmission[]> {
       attendance: row.attendance as 'yes' | 'no',
       relation: row.relation,
       message: row.message,
-      submittedAt: row.created_at
-    }));
+      submittedAt: row.created_at,
+      isCheckedIn: Boolean(checkIn?.isCheckedIn),
+      checkedInAt: checkIn?.checkedInAt,
+    };
+  };
+
+  try {
+    const data = await adminDb('getStoredRsvps');
+    return (data || []).map(mapRow);
   } catch (error) {
     console.warn('adminDb getStoredRsvps failed, trying direct Supabase fallback:', error);
     try {
       const { data, error: sbError } = await supabase.from('rsvps').select('*').order('created_at', { ascending: false });
       if (sbError) throw sbError;
-      return (data || []).map((row: any) => ({
-        id: row.id,
-        firstName: row.first_name || (row.full_name ? row.full_name.split(' ')[0] : ''),
-        lastName: row.last_name || (row.full_name ? row.full_name.substring(row.full_name.indexOf(' ') + 1) : ''),
-        email: row.email,
-        attendance: row.attendance as 'yes' | 'no',
-        relation: row.relation,
-        message: row.message,
-        submittedAt: row.created_at
-      }));
+      return (data || []).map(mapRow);
     } catch (fallbackErr) {
       console.error('Error fetching RSVPs:', fallbackErr);
       return [];
@@ -667,7 +677,7 @@ export async function getStoredWishlistItems(): Promise<WishlistItem[]> {
   }
 
   return (data || [])
-    .filter((row: any) => row.name !== '__APP_INVITATION_POSTERS__' && row.id !== '00000000-0000-0000-0000-000000000001')
+    .filter((row: any) => !row.name?.startsWith('__APP_') && !SYSTEM_CONFIG_IDS.has(row.id))
     .map((row: any) => ({
     id: row.id,
     name: row.name,
@@ -773,6 +783,7 @@ export interface InviteCode {
   is_used: boolean;
   is_shared?: boolean;
   used_by?: string;
+  assigned_to?: string;
   created_by?: string;
   created_at: string;
 }
@@ -860,11 +871,14 @@ export async function deleteInviteCodes(ids: string[]): Promise<void> {
   }
 }
 
-export async function markInviteCodeAsShared(id: string): Promise<void> {
+export async function markInviteCodeAsShared(id: string, assignedTo?: string): Promise<void> {
   try {
     await adminDb('markInviteCodeAsShared', { id });
   } catch (e) {
     await supabase.from('invite_codes').update({ is_shared: true }).eq('id', id);
+  }
+  if (assignedTo !== undefined && assignedTo.trim()) {
+    await assignInviteCode(id, assignedTo.trim());
   }
 }
 
@@ -885,6 +899,10 @@ export async function resetInviteCode(id: string): Promise<void> {
 }
 
 export async function reallocateInviteCode(id: string, createdBy: string = 'ore'): Promise<InviteCode> {
+  if (id) {
+    // Clear previous recipient tracking for the reallocated slot
+    try { await assignInviteCode(id, ''); } catch {}
+  }
   try {
     const data = await adminDb('reallocateInviteCode', { id, createdBy });
     return data;
@@ -940,21 +958,28 @@ export async function bulkMakeCodesAvailable(ids: string[]): Promise<void> {
 }
 
 export async function getInviteCodes(filterByRole?: string): Promise<InviteCode[]> {
+  const meta = await getAdminMetaFromCloud();
+  const attachRecipients = (list: InviteCode[]): InviteCode[] =>
+    list.map(c => ({
+      ...c,
+      assigned_to: meta.recipients[c.id] || c.assigned_to || undefined,
+    }));
+
   try {
     let data = await adminDb('getInviteCodes');
-    if (filterByRole && !['ore', 'dara'].includes(filterByRole)) {
+    if (filterByRole) {
       data = data.filter((c: any) => c.created_by === filterByRole);
     }
-    return data as InviteCode[];
+    return attachRecipients(data as InviteCode[]);
   } catch (err) {
     console.warn('adminDb getInviteCodes failed, trying direct Supabase fallback:', err);
     try {
       let { data, error: sbError } = await supabase.from('invite_codes').select('*').order('created_at', { ascending: false });
       if (sbError) throw sbError;
-      if (filterByRole && !['ore', 'dara'].includes(filterByRole)) {
+      if (filterByRole) {
         data = (data || []).filter((c: any) => c.created_by === filterByRole);
       }
-      return (data || []) as InviteCode[];
+      return attachRecipients((data || []) as InviteCode[]);
     } catch (fallbackErr) {
       console.error('Error fetching invite codes:', fallbackErr);
       return [];
@@ -997,10 +1022,11 @@ export async function exportInviteCodesCsv(filterByRole?: string): Promise<void>
     return new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime();
   });
 
-  const headers = ['Code', 'Status', 'Used By', 'Created At'];
+  const headers = ['Code', 'Status', 'Sent To (Assigned)', 'Used By', 'Created At'];
   const rows = sortedCodes.map(c => [
     c.code,
     c.is_used ? 'Used' : c.is_shared ? 'Shared' : 'Available',
+    sanitizeCsvCell(c.assigned_to || ''),
     sanitizeCsvCell(c.used_by || ''),
     new Date(c.created_at).toLocaleString()
   ]);
@@ -1249,4 +1275,231 @@ export async function uploadInvitationPoster(
     reader.onerror = reject;
     reader.readAsDataURL(file);
   });
+}
+
+
+// --- Cloud-Synced Admin Roles, PINs, Check-Ins & Recipient Tracking ---
+
+export interface CloudAdminConfig {
+  customRoles: AdminRoleConfig[];
+  pins: Record<string, string>;
+  codeLimits: Record<string, number>;
+  removedRoles: string[];
+}
+
+export interface CloudAdminMeta {
+  checkIns: Record<string, { isCheckedIn: boolean; checkedInAt?: string }>;
+  recipients: Record<string, string>;
+}
+
+const DEFAULT_ADMIN_CONFIG: CloudAdminConfig = {
+  customRoles: [],
+  pins: {},
+  codeLimits: {},
+  removedRoles: [],
+};
+
+const DEFAULT_ADMIN_META: CloudAdminMeta = {
+  checkIns: {},
+  recipients: {},
+};
+
+function readLocalJson<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    return { ...fallback, ...JSON.parse(raw) };
+  } catch {
+    return fallback;
+  }
+}
+
+export async function getAdminConfigFromCloud(): Promise<CloudAdminConfig> {
+  try {
+    const { data, error } = await supabase
+      .from('wishlist_items')
+      .select('description')
+      .eq('id', ADMIN_CONFIG_ROW_ID)
+      .maybeSingle();
+
+    if (!error && data?.description) {
+      const parsed = JSON.parse(data.description);
+      const cfg: CloudAdminConfig = {
+        customRoles: Array.isArray(parsed.customRoles) ? parsed.customRoles : [],
+        pins: parsed.pins || {},
+        codeLimits: parsed.codeLimits || {},
+        removedRoles: Array.isArray(parsed.removedRoles) ? parsed.removedRoles : [],
+      };
+      try { localStorage.setItem(LOCAL_ADMIN_CONFIG_KEY, JSON.stringify(cfg)); } catch {}
+      return cfg;
+    }
+  } catch (err) {
+    console.warn('Could not fetch cloud admin config, using local fallback:', err);
+  }
+  return readLocalJson(LOCAL_ADMIN_CONFIG_KEY, DEFAULT_ADMIN_CONFIG);
+}
+
+export async function saveAdminConfigToCloud(cfg: CloudAdminConfig): Promise<void> {
+  try { localStorage.setItem(LOCAL_ADMIN_CONFIG_KEY, JSON.stringify(cfg)); } catch {}
+  const { error } = await supabase.from('wishlist_items').upsert([
+    {
+      id: ADMIN_CONFIG_ROW_ID,
+      name: '__APP_ADMIN_CONFIG__',
+      quantity: 1,
+      price: 1,
+      formatted_price: '₦1',
+      category: 'Milestone Gift',
+      image: '/invitation.png',
+      description: JSON.stringify(cfg),
+    },
+  ]);
+  if (error) {
+    console.error('Failed to persist admin config to Supabase:', error);
+    throw error;
+  }
+}
+
+export async function syncAdminPinsFromCloud(): Promise<CloudAdminConfig> {
+  const cfg = await getAdminConfigFromCloud();
+  Object.entries(cfg.pins || {}).forEach(([roleId, pin]) => {
+    if (/^\d{4}$/.test(pin)) {
+      saveCustomPin(roleId, pin);
+    }
+  });
+  return cfg;
+}
+
+export async function getMergedAdminRoles(): Promise<AdminRoleConfig[]> {
+  const cfg = await syncAdminPinsFromCloud();
+  const removedSet = new Set((cfg.removedRoles || []).map(r => r.toLowerCase()));
+
+  const baseRoles: AdminRoleConfig[] = INITIAL_ADMIN_ROLES
+    .filter(r => !removedSet.has(r.role.toLowerCase()))
+    .map(r => ({
+      ...r,
+      codeLimit: cfg.codeLimits[r.role] ?? r.codeLimit,
+      defaultPin: cfg.pins[r.role] || r.defaultPin,
+    }));
+
+  const existingRoleKeys = new Set(baseRoles.map(r => r.role.toLowerCase()));
+  for (const cr of cfg.customRoles || []) {
+    if (!cr?.role || removedSet.has(cr.role.toLowerCase())) continue;
+    if (existingRoleKeys.has(cr.role.toLowerCase())) continue;
+    baseRoles.push({
+      ...cr,
+      codeLimit: cfg.codeLimits[cr.role] ?? cr.codeLimit,
+      defaultPin: cfg.pins[cr.role] || cr.defaultPin,
+    });
+    existingRoleKeys.add(cr.role.toLowerCase());
+  }
+
+  return baseRoles;
+}
+
+export async function saveAdminPin(roleId: string, newPin: string): Promise<void> {
+  if (!/^\d{4}$/.test(newPin)) throw new Error('PIN must be 4 numeric digits');
+  saveCustomPin(roleId, newPin);
+  const cfg = await getAdminConfigFromCloud();
+  cfg.pins = { ...(cfg.pins || {}), [roleId]: newPin };
+  await saveAdminConfigToCloud(cfg);
+}
+
+export async function addCustomAdminRole(roleConfig: AdminRoleConfig): Promise<AdminRoleConfig[]> {
+  const cfg = await getAdminConfigFromCloud();
+  cfg.removedRoles = (cfg.removedRoles || []).filter(r => r.toLowerCase() !== roleConfig.role.toLowerCase());
+  cfg.customRoles = [
+    ...(cfg.customRoles || []).filter(r => r.role.toLowerCase() !== roleConfig.role.toLowerCase()),
+    roleConfig,
+  ];
+  cfg.pins = { ...(cfg.pins || {}), [roleConfig.role]: roleConfig.defaultPin };
+  if (roleConfig.codeLimit) {
+    cfg.codeLimits = { ...(cfg.codeLimits || {}), [roleConfig.role]: roleConfig.codeLimit };
+  }
+  saveCustomPin(roleConfig.role, roleConfig.defaultPin);
+  await saveAdminConfigToCloud(cfg);
+  return getMergedAdminRoles();
+}
+
+export async function removeCustomAdminRole(roleId: string): Promise<AdminRoleConfig[]> {
+  const cfg = await getAdminConfigFromCloud();
+  cfg.customRoles = (cfg.customRoles || []).filter(r => r.role.toLowerCase() !== roleId.toLowerCase());
+  if (!cfg.removedRoles.some(r => r.toLowerCase() === roleId.toLowerCase())) {
+    cfg.removedRoles = [...(cfg.removedRoles || []), roleId];
+  }
+  await saveAdminConfigToCloud(cfg);
+  return getMergedAdminRoles();
+}
+
+export async function updateAdminRoleCodeLimit(roleId: string, limit: number): Promise<AdminRoleConfig[]> {
+  const cfg = await getAdminConfigFromCloud();
+  cfg.codeLimits = { ...(cfg.codeLimits || {}), [roleId]: limit };
+  cfg.customRoles = (cfg.customRoles || []).map(r =>
+    r.role.toLowerCase() === roleId.toLowerCase() ? { ...r, codeLimit: limit } : r
+  );
+  await saveAdminConfigToCloud(cfg);
+  return getMergedAdminRoles();
+}
+
+export async function getAdminMetaFromCloud(): Promise<CloudAdminMeta> {
+  try {
+    const { data, error } = await supabase
+      .from('wishlist_items')
+      .select('description')
+      .eq('id', ADMIN_META_ROW_ID)
+      .maybeSingle();
+
+    if (!error && data?.description) {
+      const parsed = JSON.parse(data.description);
+      const meta: CloudAdminMeta = {
+        checkIns: parsed.checkIns || {},
+        recipients: parsed.recipients || {},
+      };
+      try { localStorage.setItem(LOCAL_ADMIN_META_KEY, JSON.stringify(meta)); } catch {}
+      return meta;
+    }
+  } catch (err) {
+    console.warn('Could not fetch cloud admin meta, using local fallback:', err);
+  }
+  return readLocalJson(LOCAL_ADMIN_META_KEY, DEFAULT_ADMIN_META);
+}
+
+export async function saveAdminMetaToCloud(meta: CloudAdminMeta): Promise<void> {
+  try { localStorage.setItem(LOCAL_ADMIN_META_KEY, JSON.stringify(meta)); } catch {}
+  const { error } = await supabase.from('wishlist_items').upsert([
+    {
+      id: ADMIN_META_ROW_ID,
+      name: '__APP_ADMIN_META__',
+      quantity: 1,
+      price: 1,
+      formatted_price: '₦1',
+      category: 'Milestone Gift',
+      image: '/invitation.png',
+      description: JSON.stringify(meta),
+    },
+  ]);
+  if (error) {
+    console.error('Failed to persist admin meta to Supabase:', error);
+    throw error;
+  }
+}
+
+export async function toggleRsvpCheckIn(rsvpId: string, isCheckedIn: boolean): Promise<void> {
+  const meta = await getAdminMetaFromCloud();
+  if (isCheckedIn) {
+    meta.checkIns[rsvpId] = { isCheckedIn: true, checkedInAt: new Date().toISOString() };
+  } else {
+    delete meta.checkIns[rsvpId];
+  }
+  await saveAdminMetaToCloud(meta);
+}
+
+export async function assignInviteCode(codeId: string, assignedTo?: string): Promise<void> {
+  const meta = await getAdminMetaFromCloud();
+  const trimmed = (assignedTo || '').trim();
+  if (trimmed) {
+    meta.recipients[codeId] = trimmed;
+  } else {
+    delete meta.recipients[codeId];
+  }
+  await saveAdminMetaToCloud(meta);
 }

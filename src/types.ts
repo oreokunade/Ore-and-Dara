@@ -7,6 +7,19 @@ export interface RsvpSubmission {
   relation?: string;
   message?: string;
   submittedAt: string;
+  isCheckedIn?: boolean;
+  checkedInAt?: string;
+}
+
+export interface AdminRoleConfig {
+  role: string;
+  label: string;
+  defaultPin: string;
+  isMaster?: boolean;
+  accessPoint: 'super' | 'family' | 'coordinator';
+  codeLimit?: number;
+  createdAt?: string;
+  isPermanent?: boolean;
 }
 
 export interface ToastMessage {
