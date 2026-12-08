@@ -166,17 +166,6 @@ export const RsvpForm: FC<RsvpFormProps> = ({ onNotify }) => {
           >
             Confirm Your Attendance
           </motion.h3>
-          <motion.div
-            initial={{ opacity: 0 }}
-            whileInView={{ opacity: 1 }}
-            viewport={{ once: true }}
-            transition={{ delay: 0.3 }}
-            className="mt-6 inline-block border-t border-brand-gold/30 pt-4"
-          >
-            <p className="font-sans text-brand-muted text-[17px] sm:text-lg">
-              Kindly RSVP by <span className="font-semibold text-brand-espresso">November 20th, 2026</span>
-            </p>
-          </motion.div>
         </div>
 
         {/* Form or Submitted Confirmation State */}

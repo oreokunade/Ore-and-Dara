@@ -1053,7 +1053,7 @@ export const DEFAULT_INVITATION_MESSAGES = {
 We are absolutely overjoyed to invite you to celebrate with us as we tie the knot on *Saturday, December 12th, 2026*!
 
 📌 *YOUR EXCLUSIVE RSVP CODE* 📌
-To help us finalize our guest list, please use your unique code 👉 *{code}* 👈 to RSVP online on or before *November 20th, 2026* here: 
+To help us finalize our guest list, please use your unique code 👉 *{code}* 👈 to RSVP online here: 
 🔗 {link}
 *(Kindly note that this code can only be used once)*
 
@@ -1065,7 +1065,7 @@ We are overjoyed to invite you as our valued family & VIP guest to celebrate our
 ✨ *Events Include:* Traditional Engagement, Church Solemnization, Reception & Exclusive Afterparty.
 
 📌 *YOUR EXCLUSIVE RSVP CODE* 📌
-To help us finalize our guest list, please use your unique code 👉 *{code}* 👈 to RSVP online on or before *November 20th, 2026* here: 
+To help us finalize our guest list, please use your unique code 👉 *{code}* 👈 to RSVP online here: 
 🔗 {link}
 *(Kindly note that this code can only be used once)*
 
@@ -1119,7 +1119,7 @@ export function formatInviteMessage(
 
   // Fallback to role-specific default if no custom template
   const codeSection = `📌 *YOUR EXCLUSIVE RSVP CODE* 📌
-To help us finalize our guest list, please use your unique code 👉 *${code}* 👈 to RSVP online on or before *November 20th, 2026* here: 
+To help us finalize our guest list, please use your unique code 👉 *${code}* 👈 to RSVP online here: 
 🔗 ${websiteUrl}
 *(Kindly note that this code can only be used once)*
 ✨ *A Gentle Reminder:* As much as we love little ones, this will be an adult-only celebration. Thank you so much for understanding!`;
