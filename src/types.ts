@@ -56,6 +56,9 @@ export interface WishlistItem {
   description: string;
   isFunded?: boolean;
   fundedBy?: string;
+  fundedAmount?: number;
+  contributorCount?: number;
+  contributors?: Array<{ name: string; amount: number }>;
   isReserved?: boolean;
   reservedUntil?: string;
   reservedByEmail?: string;

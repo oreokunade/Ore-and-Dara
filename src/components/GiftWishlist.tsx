@@ -14,6 +14,8 @@ interface GiftWishlistProps {
   onNotify: (title: string, message?: string) => void;
 }
 
+const CONTRIBUTE_THRESHOLD = 100000;
+
 export const GiftWishlist: FC<GiftWishlistProps> = ({ onNotify }) => {
   const [items, setItems] = useState<WishlistItem[]>(INITIAL_WISHLIST_ITEMS);
 
@@ -21,6 +23,8 @@ export const GiftWishlist: FC<GiftWishlistProps> = ({ onNotify }) => {
   
   // Checkout Modal State
   const [purchaseQuantity, setPurchaseQuantity] = useState(1);
+  const [paymentMode, setPaymentMode] = useState<'full' | 'contribute'>('full');
+  const [contributeAmount, setContributeAmount] = useState<string>('');
   const [cashGiftAmount, setCashGiftAmount] = useState<number>(0);
   const [customCashAmount, setCustomCashAmount] = useState<string>('');
   const [giverName, setGiverName] = useState('');
@@ -33,6 +37,7 @@ export const GiftWishlist: FC<GiftWishlistProps> = ({ onNotify }) => {
 
   // Reservation Modal State
   const [reminderItem, setReminderItem] = useState<WishlistItem | null>(null);
+  const [contributorsModalItem, setContributorsModalItem] = useState<WishlistItem | null>(null);
   const [reminderEmail, setReminderEmail] = useState('');
   const [reminderName, setReminderName] = useState('');
   const [reminderRelation, setReminderRelation] = useState('');
@@ -40,7 +45,7 @@ export const GiftWishlist: FC<GiftWishlistProps> = ({ onNotify }) => {
   const [reminderSaved, setReminderSaved] = useState(false);
 
   // Isolate scroll so background page cannot scroll when any modal is open
-  const isAnyModalOpen = activeItem !== null || reminderItem !== null;
+  const isAnyModalOpen = activeItem !== null || reminderItem !== null || contributorsModalItem !== null;
   useEffect(() => {
     if (isAnyModalOpen) {
       const lenis = (window as any).lenis;
@@ -92,14 +97,57 @@ export const GiftWishlist: FC<GiftWishlistProps> = ({ onNotify }) => {
 
       setItems(
         baseItems.map((item) => {
-          const pledgeMatch = pledges.find((p) => p.itemId === item.id || p.itemName.toLowerCase() === item.name.toLowerCase());
-          const reservationMatch = activeReservations.find((r) => r.itemId === item.id || r.itemName.toLowerCase() === item.name.toLowerCase());
+          const itemNameLower = item.name.toLowerCase();
+          const itemPledges = pledges.filter(
+            (p) =>
+              p.itemId === item.id ||
+              p.itemName.toLowerCase() === itemNameLower ||
+              p.itemName.toLowerCase().startsWith(`${itemNameLower} (`)
+          );
+          const reservationMatch = activeReservations.find(
+            (r) => r.itemId === item.id || r.itemName.toLowerCase() === itemNameLower
+          );
+
+          const totalGoal = item.price * Math.max(1, item.quantity || 1);
+          const fundedAmount = itemPledges.reduce((sum, p) => sum + (p.amount || 0), 0);
+
+          // Aggregate pledges per contributor and sort descending by total contributed amount
+          const contributorTotals = new Map<string, { name: string; amount: number }>();
+          for (const p of itemPledges) {
+            const rawName = (p.giverName || 'Cherished Guest').trim();
+            const key = rawName.toLowerCase();
+            const existing = contributorTotals.get(key);
+            if (existing) {
+              existing.amount += p.amount || 0;
+            } else {
+              contributorTotals.set(key, { name: rawName, amount: p.amount || 0 });
+            }
+          }
+          const sortedContributors = Array.from(contributorTotals.values()).sort((a, b) => b.amount - a.amount);
+
+          const isBigTicket = item.price > CONTRIBUTE_THRESHOLD;
+          const isFunded =
+            item.price === 0
+              ? false
+              : isBigTicket
+                ? fundedAmount >= totalGoal
+                : itemPledges.length > 0;
+          const fundedBy =
+            item.price === 0 || sortedContributors.length === 0
+              ? undefined
+              : sortedContributors.length === 1
+                ? sortedContributors[0].name
+                : `${sortedContributors[0].name} & ${sortedContributors.length - 1} other${sortedContributors.length > 2 ? 's' : ''}`;
+          const hasAnyContribution = fundedAmount > 0;
 
           return {
             ...item,
-            isFunded: item.price === 0 ? false : !!pledgeMatch,
-            fundedBy: item.price === 0 ? undefined : pledgeMatch?.giverName,
-            isReserved: item.price === 0 ? false : (!pledgeMatch && !!reservationMatch),
+            isFunded,
+            fundedBy,
+            fundedAmount: item.price === 0 ? 0 : fundedAmount,
+            contributorCount: sortedContributors.length,
+            contributors: item.price === 0 ? [] : sortedContributors,
+            isReserved: item.price === 0 ? false : (!isFunded && !hasAnyContribution && !!reservationMatch),
             reservedUntil: item.price === 0 ? undefined : reservationMatch?.expiresAt,
             reservedByEmail: item.price === 0 ? undefined : reservationMatch?.email,
             reservedByName: item.price === 0 ? undefined : reservationMatch?.reservedByName,
@@ -201,19 +249,33 @@ export const GiftWishlist: FC<GiftWishlistProps> = ({ onNotify }) => {
 
     try {
       const isCashGift = activeItem.price === 0;
-      const finalAmount = isCashGift 
-        ? (cashGiftAmount === -1 ? parseInt(customCashAmount.replace(/\D/g, '') || '0', 10) : cashGiftAmount)
-        : activeItem.price * purchaseQuantity;
+      const isBigTicket = activeItem.price > CONTRIBUTE_THRESHOLD;
+      const totalGoal = activeItem.price * Math.max(1, activeItem.quantity || 1);
+      const alreadyFunded = activeItem.fundedAmount || 0;
+      const remainingBalance = Math.max(0, totalGoal - alreadyFunded);
+      const isPartialContribution = isBigTicket && paymentMode === 'contribute';
 
-      if (isCashGift && finalAmount < 1000) {
-        onNotify('Error', 'Please enter a valid cash gift amount (Minimum ₦1,000)');
+      const finalAmount = isCashGift
+        ? (cashGiftAmount === -1 ? parseInt(customCashAmount.replace(/\D/g, '') || '0', 10) : cashGiftAmount)
+        : isPartialContribution
+          ? parseInt(contributeAmount.replace(/\D/g, '') || '0', 10)
+          : (isBigTicket && alreadyFunded > 0 && !activeItem.isFunded ? remainingBalance : activeItem.price * purchaseQuantity);
+
+      if ((isCashGift || isPartialContribution) && finalAmount < 1000) {
+        onNotify('Error', 'Please enter a valid amount (Minimum ₦1,000)');
         setIsSubmitting(false);
         return;
       }
 
+      const pledgeItemName = isCashGift
+        ? 'Cash Gift'
+        : isPartialContribution
+          ? `${activeItem.name} (Contribution)`
+          : (purchaseQuantity > 1 ? `${activeItem.name} (Qty: ${purchaseQuantity})` : activeItem.name);
+
       const pledge = await saveGiftPledge({
         itemId: activeItem.id,
-        itemName: isCashGift ? 'Cash Gift' : (purchaseQuantity > 1 ? `${activeItem.name} (Qty: ${purchaseQuantity})` : activeItem.name),
+        itemName: pledgeItemName,
         amount: finalAmount,
         giverName: giverName.trim(),
         giverEmail: giverEmail.trim() || undefined,
@@ -223,19 +285,46 @@ export const GiftWishlist: FC<GiftWishlistProps> = ({ onNotify }) => {
 
       // Update item in state
       setItems((prev) =>
-        prev.map((it) =>
-          it.id === activeItem.id
-            ? {
-                ...it,
-                isFunded: it.price === 0 ? false : true,
-                fundedBy: it.price === 0 ? undefined : giverName.trim(),
-                isReserved: false,
-                reservedUntil: undefined,
-                reservedByName: undefined,
-                reservedByEmail: undefined
-              }
-            : it
-        )
+        prev.map((it) => {
+          if (it.id !== activeItem.id) return it;
+          if (it.price === 0) return it;
+
+          const itemGoal = it.price * Math.max(1, it.quantity || 1);
+          const nextFundedAmount = (it.fundedAmount || 0) + finalAmount;
+          const existingContributors = [...(it.contributors || [])];
+          const trimmedName = giverName.trim();
+          const existingIdx = existingContributors.findIndex(
+            (c) => c.name.toLowerCase() === trimmedName.toLowerCase()
+          );
+          if (existingIdx >= 0) {
+            existingContributors[existingIdx] = {
+              ...existingContributors[existingIdx],
+              amount: existingContributors[existingIdx].amount + finalAmount,
+            };
+          } else {
+            existingContributors.push({ name: trimmedName, amount: finalAmount });
+          }
+          existingContributors.sort((a, b) => b.amount - a.amount);
+
+          const nextIsFunded = it.price > CONTRIBUTE_THRESHOLD ? nextFundedAmount >= itemGoal : true;
+          const nextFundedBy =
+            existingContributors.length === 1
+              ? existingContributors[0].name
+              : `${existingContributors[0].name} & ${existingContributors.length - 1} other${existingContributors.length > 2 ? 's' : ''}`;
+
+          return {
+            ...it,
+            isFunded: nextIsFunded,
+            fundedBy: nextFundedBy,
+            fundedAmount: nextFundedAmount,
+            contributorCount: existingContributors.length,
+            contributors: existingContributors,
+            isReserved: false,
+            reservedUntil: undefined,
+            reservedByName: undefined,
+            reservedByEmail: undefined
+          };
+        })
       );
 
       // Trigger celebration confetti
@@ -254,7 +343,7 @@ export const GiftWishlist: FC<GiftWishlistProps> = ({ onNotify }) => {
         giverEmail: giverEmail.trim() || undefined,
         giverRelation: giverRelation || undefined,
         giverNote: giverNote.trim() || undefined,
-        itemName: isCashGift ? 'Cash Gift' : activeItem.name,
+        itemName: pledgeItemName,
         amount: finalAmount,
       }).catch((err) => console.error('Failed to send gift notification email:', err));
 
@@ -271,6 +360,8 @@ export const GiftWishlist: FC<GiftWishlistProps> = ({ onNotify }) => {
   const closeModal = () => {
     setActiveItem(null);
     setJustGifted(null);
+    setPaymentMode('full');
+    setContributeAmount('');
     setGiverName('');
     setGiverEmail('');
     setGiverRelation('');
@@ -353,10 +444,17 @@ export const GiftWishlist: FC<GiftWishlistProps> = ({ onNotify }) => {
                   className="w-full h-full object-cover object-center group-hover:scale-105 transition-transform duration-700 ease-out"
                 />
 
-                {!item.isFunded && item.isReserved && (
+                {!item.isFunded && item.isReserved && !(item.fundedAmount && item.fundedAmount > 0) && (
                   <span className="absolute top-3 right-3 px-2.5 py-1 rounded-full bg-brand-espresso/85 backdrop-blur-xs text-brand-cream text-[10px] font-sans font-semibold tracking-wider flex items-center gap-1 shadow-sm">
                     <Clock className="w-3 h-3 text-brand-gold" />
                     Reserved
+                  </span>
+                )}
+
+                {!item.isFunded && item.price > CONTRIBUTE_THRESHOLD && (item.fundedAmount || 0) > 0 && (
+                  <span className="absolute top-3 right-3 px-2.5 py-1 rounded-full bg-emerald-700/90 backdrop-blur-xs text-white text-[10px] font-sans font-bold tracking-wider flex items-center gap-1 shadow-sm">
+                    <Heart className="w-3 h-3 fill-white" />
+                    {Math.min(99, Math.round(((item.fundedAmount || 0) / (item.price * Math.max(1, item.quantity || 1))) * 100))}% Funded
                   </span>
                 )}
 
@@ -370,6 +468,18 @@ export const GiftWishlist: FC<GiftWishlistProps> = ({ onNotify }) => {
                       <span className="text-[8px] sm:text-[10px] font-sans font-bold uppercase tracking-widest text-brand-muted text-center line-clamp-1 w-full mt-1">
                         By {item.fundedBy || 'Cherished Guest'}
                       </span>
+                      {item.contributors && item.contributors.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setContributorsModalItem(item);
+                          }}
+                          className="mt-1.5 text-[9px] sm:text-[10px] font-sans font-bold text-brand-goldDark hover:underline uppercase tracking-wider cursor-pointer"
+                        >
+                          {item.contributors.length > 1 ? `View all ${item.contributors.length}` : 'View contributor'}
+                        </button>
+                      )}
                     </div>
                   </div>
                 )}
@@ -389,15 +499,57 @@ export const GiftWishlist: FC<GiftWishlistProps> = ({ onNotify }) => {
 
                 {/* Price & Quantity */}
                 {item.price > 0 && (
-                  <div className="mt-2 sm:mt-4 mb-2 sm:mb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-1 sm:gap-0">
-                    <span className="font-mono text-base sm:text-2xl font-bold text-brand-espresso">
-                      {item.formattedPrice}
-                    </span>
-                    {item.quantity > 1 && (
-                      <span className="px-2 sm:px-3 py-0.5 sm:py-1 rounded-full bg-brand-gold/40 text-brand-espresso text-[9px] sm:text-[10px] font-sans font-bold uppercase tracking-wider self-start sm:self-auto">
-                        Qty: {item.quantity} Needed
+                  <div className="mt-2 sm:mt-4 mb-2 sm:mb-3 space-y-2">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 sm:gap-0">
+                      <span className="font-mono text-base sm:text-2xl font-bold text-brand-espresso">
+                        {item.formattedPrice}
                       </span>
-                    )}
+                      {item.quantity > 1 && (
+                        <span className="px-2 sm:px-3 py-0.5 sm:py-1 rounded-full bg-brand-gold/40 text-brand-espresso text-[9px] sm:text-[10px] font-sans font-bold uppercase tracking-wider self-start sm:self-auto">
+                          Qty: {item.quantity} Needed
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Group Gifting Progress Bar for Big-Ticket Items (> ₦100,000) */}
+                    {item.price > CONTRIBUTE_THRESHOLD && !item.isFunded && (item.fundedAmount || 0) > 0 && (() => {
+                      const goal = item.price * Math.max(1, item.quantity || 1);
+                      const raised = item.fundedAmount || 0;
+                      const remaining = Math.max(0, goal - raised);
+                      const pct = Math.min(100, Math.round((raised / goal) * 100));
+                      return (
+                        <div className="bg-brand-cream/70 border border-brand-sand/50 rounded-xl p-2 sm:p-2.5 space-y-1.5">
+                          <div className="w-full h-1.5 sm:h-2 bg-brand-sand/50 rounded-full overflow-hidden">
+                            <div
+                              className="h-full bg-gradient-to-r from-brand-goldDark to-emerald-600 rounded-full transition-all duration-500"
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+                          <div className="flex flex-wrap items-center justify-between gap-1 text-[9px] sm:text-[11px] font-sans">
+                            <span className="font-bold text-emerald-800">
+                              ₦{raised.toLocaleString('en-NG')} raised
+                            </span>
+                            <span className="font-semibold text-brand-muted">
+                              ₦{remaining.toLocaleString('en-NG')} left
+                            </span>
+                          </div>
+                          {item.fundedBy && (
+                            <div className="flex items-center justify-between gap-1 pt-1 border-t border-brand-sand/40 text-[9px] sm:text-[10px] font-sans">
+                              <span className="text-brand-espresso font-semibold truncate">
+                                By {item.fundedBy}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setContributorsModalItem(item)}
+                                className="text-brand-goldDark font-bold hover:underline shrink-0 cursor-pointer"
+                              >
+                                View all
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
                 )}
 
@@ -407,6 +559,8 @@ export const GiftWishlist: FC<GiftWishlistProps> = ({ onNotify }) => {
                     onClick={() => {
                       setActiveItem(item);
                       setPurchaseQuantity(1);
+                      setPaymentMode('full');
+                      setContributeAmount('');
                     }}
                     className={`w-full py-2 sm:py-3 rounded-xl text-[10px] sm:text-xs font-sans font-bold tracking-widest uppercase transition-all duration-200 shadow-sm flex items-center justify-center gap-1 sm:gap-2 ${
                       item.isFunded
@@ -415,10 +569,18 @@ export const GiftWishlist: FC<GiftWishlistProps> = ({ onNotify }) => {
                     }`}
                   >
                     <CreditCard className="w-3 sm:w-4 h-3 sm:h-4" />
-                    <span>{item.price === 0 ? 'Give' : (item.isFunded ? 'Gift Again' : 'Pay for Item')}</span>
+                    <span>
+                      {item.price === 0
+                        ? 'Give'
+                        : item.isFunded
+                          ? 'Gift Again'
+                          : item.price > CONTRIBUTE_THRESHOLD
+                            ? ((item.fundedAmount || 0) > 0 ? 'Contribute / Complete' : 'Pay or Contribute')
+                            : 'Pay for Item'}
+                    </span>
                   </button>
 
-                  {!item.isFunded && (
+                  {!item.isFunded && !(item.fundedAmount && item.fundedAmount > 0) && (
                     item.isReserved ? (
                       <div className="w-full relative overflow-hidden rounded-xl border border-brand-espresso/10 bg-gradient-to-r from-brand-sand/40 to-brand-sand/10 p-2 sm:p-3">
                         <div className="flex flex-col sm:flex-row sm:items-center justify-between relative z-10 gap-1 sm:gap-2">
@@ -604,6 +766,134 @@ export const GiftWishlist: FC<GiftWishlistProps> = ({ onNotify }) => {
                                 </span>
                               </div>
                             </div>
+                          ) : activeItem.price > CONTRIBUTE_THRESHOLD ? (
+                            (() => {
+                              const goal = activeItem.price * Math.max(1, activeItem.quantity || 1);
+                              const raised = activeItem.fundedAmount || 0;
+                              const remaining = Math.max(0, goal - raised);
+                              const payFullValue = raised > 0 && !activeItem.isFunded ? remaining : activeItem.price * purchaseQuantity;
+                              const parsedContribute = parseInt(contributeAmount.replace(/\D/g, '') || '0', 10);
+                              const displayTotal = paymentMode === 'contribute' ? parsedContribute : payFullValue;
+                              const presets = [20000, 50000, 100000, Math.round(payFullValue / 2)].filter(
+                                (val, idx, arr) => val >= 5000 && val < payFullValue && arr.indexOf(val) === idx
+                              ).slice(0, 4);
+
+                              return (
+                                <div className="w-full space-y-3 mt-1">
+                                  {raised > 0 && !activeItem.isFunded && (
+                                    <div className="bg-brand-cream/80 border border-brand-sand/60 rounded-xl p-2.5 space-y-1.5">
+                                      <div className="w-full h-2 bg-brand-sand/50 rounded-full overflow-hidden">
+                                        <div
+                                          className="h-full bg-gradient-to-r from-brand-goldDark to-emerald-600 rounded-full"
+                                          style={{ width: `${Math.min(100, Math.round((raised / goal) * 100))}%` }}
+                                        />
+                                      </div>
+                                      <div className="flex items-center justify-between text-[11px] font-sans">
+                                        <span className="font-bold text-emerald-800">₦{raised.toLocaleString('en-NG')} raised</span>
+                                        <span className="font-semibold text-brand-muted">₦{remaining.toLocaleString('en-NG')} remaining</span>
+                                      </div>
+                                    </div>
+                                  )}
+
+                                  {/* Payment Mode Toggle */}
+                                  <div className="grid grid-cols-2 gap-2 bg-brand-sand/30 p-1 rounded-xl">
+                                    <button
+                                      type="button"
+                                      onClick={() => setPaymentMode('full')}
+                                      className={`py-2 px-2.5 rounded-lg text-[11px] font-sans font-bold uppercase tracking-wider transition-all ${
+                                        paymentMode === 'full'
+                                          ? 'bg-brand-espresso text-brand-cream shadow-sm'
+                                          : 'text-brand-muted hover:text-brand-espresso'
+                                      }`}
+                                    >
+                                      {raised > 0 && !activeItem.isFunded ? 'Pay Remaining' : 'Pay Full Amount'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setPaymentMode('contribute')}
+                                      className={`py-2 px-2.5 rounded-lg text-[11px] font-sans font-bold uppercase tracking-wider transition-all ${
+                                        paymentMode === 'contribute'
+                                          ? 'bg-brand-espresso text-brand-cream shadow-sm'
+                                          : 'text-brand-muted hover:text-brand-espresso'
+                                      }`}
+                                    >
+                                      Contribute Any Amount
+                                    </button>
+                                  </div>
+
+                                  {paymentMode === 'contribute' ? (
+                                    <div className="space-y-2.5">
+                                      {presets.length > 0 && (
+                                        <div className="flex flex-wrap gap-1.5">
+                                          {presets.map((amt) => (
+                                            <button
+                                              key={amt}
+                                              type="button"
+                                              onClick={() => setContributeAmount(amt.toLocaleString('en-NG'))}
+                                              className={`px-3 py-1.5 rounded-lg text-xs font-mono font-bold transition-all border ${
+                                                parsedContribute === amt
+                                                  ? 'bg-brand-espresso text-brand-goldLight border-brand-espresso'
+                                                  : 'bg-white text-brand-espresso border-brand-sand hover:border-brand-gold'
+                                              }`}
+                                            >
+                                              ₦{amt.toLocaleString('en-NG')}
+                                            </button>
+                                          ))}
+                                        </div>
+                                      )}
+                                      <div className="relative">
+                                        <span className="absolute left-4 top-1/2 -translate-y-1/2 font-mono font-bold text-lg text-brand-espresso">₦</span>
+                                        <input
+                                          type="text"
+                                          inputMode="numeric"
+                                          value={contributeAmount}
+                                          onChange={(e) => {
+                                            const val = e.target.value.replace(/\D/g, '');
+                                            setContributeAmount(val ? parseInt(val, 10).toLocaleString('en-NG') : '');
+                                          }}
+                                          placeholder="Enter your contribution (e.g. 50,000)"
+                                          className="w-full pl-10 pr-4 py-3 bg-white border-2 border-brand-gold/50 rounded-xl font-mono text-base font-semibold text-brand-espresso focus:outline-none focus:border-brand-gold focus:ring-2 focus:ring-brand-gold/20 placeholder:text-brand-muted/40 placeholder:font-sans placeholder:text-xs placeholder:font-normal"
+                                        />
+                                      </div>
+                                      <p className="text-[10px] text-brand-muted font-sans pl-1">
+                                        Every contribution helps us reach our ₦{goal.toLocaleString('en-NG')} goal (Min: ₦1,000)
+                                      </p>
+                                    </div>
+                                  ) : (
+                                    activeItem.quantity > 1 && raised === 0 && (
+                                      <div className="flex items-center gap-3 bg-brand-sand/30 rounded-lg p-1.5 w-max">
+                                        <button
+                                          type="button"
+                                          onClick={() => setPurchaseQuantity(Math.max(1, purchaseQuantity - 1))}
+                                          className="w-10 h-10 flex items-center justify-center rounded-md bg-white text-brand-espresso shadow-sm hover:bg-brand-sand transition-colors disabled:opacity-50 text-lg"
+                                          disabled={purchaseQuantity <= 1}
+                                        >
+                                          -
+                                        </button>
+                                        <span className="font-sans font-semibold text-sm w-4 text-center">{purchaseQuantity}</span>
+                                        <button
+                                          type="button"
+                                          onClick={() => setPurchaseQuantity(Math.min(activeItem.quantity, purchaseQuantity + 1))}
+                                          className="w-10 h-10 flex items-center justify-center rounded-md bg-white text-brand-espresso shadow-sm hover:bg-brand-sand transition-colors disabled:opacity-50 text-lg"
+                                          disabled={purchaseQuantity >= activeItem.quantity}
+                                        >
+                                          +
+                                        </button>
+                                      </div>
+                                    )
+                                  )}
+
+                                  <div className="flex flex-col items-end pt-1">
+                                    <span className="text-[10px] uppercase text-brand-muted font-sans font-semibold">
+                                      {paymentMode === 'contribute' ? 'Your Contribution:' : (raised > 0 && !activeItem.isFunded ? 'Remaining Balance:' : 'Total Cost:')}
+                                    </span>
+                                    <span className="font-mono text-xl font-bold text-brand-espresso">
+                                      {displayTotal.toLocaleString('en-NG', { style: 'currency', currency: 'NGN', minimumFractionDigits: 0 })}
+                                    </span>
+                                  </div>
+                                </div>
+                              );
+                            })()
                           ) : (
                             <>
                               <div className="flex items-center gap-3 bg-brand-sand/30 rounded-lg p-1.5 w-max">
@@ -1037,6 +1327,103 @@ export const GiftWishlist: FC<GiftWishlistProps> = ({ onNotify }) => {
                   </form>
                 </div>
               )}
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* View All Contributors Modal */}
+      <AnimatePresence>
+        {contributorsModalItem && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-[110] bg-brand-espresso/75 backdrop-blur-md flex items-center justify-center p-4"
+            onClick={() => setContributorsModalItem(null)}
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95, y: 15 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.95, y: 15 }}
+              className="bg-brand-ivory rounded-3xl max-w-md w-full shadow-2xl overflow-hidden border border-brand-sand/60"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="bg-brand-espresso px-6 py-5 flex items-center justify-between">
+                <div className="min-w-0 pr-3">
+                  <p className="text-[10px] uppercase tracking-widest text-brand-gold font-sans font-bold">
+                    Item Contributors
+                  </p>
+                  <h4 className="font-serif text-xl text-brand-cream truncate mt-0.5">
+                    {contributorsModalItem.name}
+                  </h4>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setContributorsModalItem(null)}
+                  className="p-2 rounded-full bg-white/10 hover:bg-white/20 text-brand-cream transition-colors shrink-0 cursor-pointer"
+                  aria-label="Close contributors"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-6 max-h-[65dvh] overflow-y-auto space-y-4">
+                {(() => {
+                  const goal = contributorsModalItem.price * Math.max(1, contributorsModalItem.quantity || 1);
+                  const raised = contributorsModalItem.fundedAmount || 0;
+                  const pct = goal > 0 ? Math.min(100, Math.round((raised / goal) * 100)) : 100;
+                  const list = contributorsModalItem.contributors || [];
+                  return (
+                    <>
+                      <div className="bg-white rounded-2xl p-4 border border-brand-sand/50 space-y-2">
+                        <div className="flex items-center justify-between text-xs font-sans">
+                          <span className="font-bold text-emerald-800">₦{raised.toLocaleString('en-NG')} raised</span>
+                          <span className="font-semibold text-brand-muted">Goal: ₦{goal.toLocaleString('en-NG')} ({pct}%)</span>
+                        </div>
+                        <div className="w-full h-2 bg-brand-sand/40 rounded-full overflow-hidden">
+                          <div
+                            className="h-full bg-gradient-to-r from-brand-goldDark to-emerald-600 rounded-full"
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="space-y-2">
+                        {list.map((c, idx) => (
+                          <div
+                            key={`${c.name}-${idx}`}
+                            className="flex items-center justify-between gap-3 bg-white px-4 py-3 rounded-2xl border border-brand-sand/40 shadow-2xs"
+                          >
+                            <div className="flex items-center gap-3 min-w-0">
+                              <span className={`w-7 h-7 rounded-full flex items-center justify-center text-xs font-mono font-bold shrink-0 ${
+                                idx === 0
+                                  ? 'bg-brand-gold/25 text-brand-goldDark border border-brand-gold/40'
+                                  : 'bg-brand-sand/40 text-brand-muted'
+                              }`}>
+                                {idx + 1}
+                              </span>
+                              <div className="min-w-0">
+                                <p className="font-sans font-semibold text-sm text-brand-espresso truncate">
+                                  {c.name}
+                                </p>
+                                {idx === 0 && list.length > 1 && (
+                                  <span className="text-[10px] uppercase tracking-wider font-bold text-brand-goldDark">
+                                    Top Contributor
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                            <span className="font-mono font-bold text-sm text-brand-espresso shrink-0">
+                              ₦{c.amount.toLocaleString('en-NG')}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </>
+                  );
+                })()}
+              </div>
             </motion.div>
           </motion.div>
         )}
