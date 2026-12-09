@@ -2,7 +2,7 @@ import { useState, useEffect, FC, useMemo, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Download, Users, Mail, MessageSquare, Trash2, Gift, KeyRound, Plus, Copy, Check, LogOut, Filter, Heart, Clock, Edit2, RotateCcw, XCircle, Image as ImageIcon, UploadCloud, Eye, EyeOff, Share2, Sparkles, Save, Smartphone, Search, ShieldCheck, UserPlus, AlertCircle, CheckCircle2, X } from 'lucide-react';
 import { 
-  getStoredRsvps, deleteRsvp,
+  getStoredRsvps, deleteRsvp, bulkSaveManualRsvps,
   getStoredGiftPledgesAdmin, exportGiftPledgesCsv, deleteGiftPledge,
   getInviteCodes, generateInviteCode, bulkGenerateInviteCodes, deleteInviteCodes, markInviteCodeAsShared, unmarkInviteCodeAsShared, reallocateInviteCode, assignInviteCode, InviteCode,
   getStoredWishlistItems, saveWishlistItem, deleteWishlistItem, updateWishlistItem,
@@ -44,6 +44,80 @@ async function fetchPosterBlob(url: string): Promise<Blob> {
   const res = await fetch(url);
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.blob();
+}
+
+interface ParsedBulkGuest {
+  tempId: string;
+  firstName: string;
+  lastName: string;
+  isDuplicate: boolean;
+  duplicateReason?: 'existing' | 'batch';
+  overrideApproved: boolean;
+}
+
+function toSmartTitleCase(str: string): string {
+  const isAllUpper = str === str.toUpperCase() && /[A-Z]/.test(str);
+  const isAllLower = str === str.toLowerCase() && /[a-z]/.test(str);
+  if (!isAllUpper && !isAllLower) return str;
+  return str
+    .toLowerCase()
+    .replace(/(^|[\s\-'/&])([a-z])/g, (_, sep, ch) => sep + ch.toUpperCase());
+}
+
+function parseBulkGuestInput(rawText: string, existingRsvps: RsvpSubmission[]): ParsedBulkGuest[] {
+  const existingSet = new Set(
+    existingRsvps.map((r) => `${(r.firstName || '').trim()} ${(r.lastName || '').trim()}`.trim().toLowerCase().replace(/\s+/g, ' '))
+  );
+
+  // Split by newlines or semicolons; also split comma-separated lists on a line
+  const rawChunks: string[] = [];
+  for (const line of rawText.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    // If line has commas or semicolons, split them into individual entries
+    const subParts = trimmed.split(/[;,]+/);
+    for (const part of subParts) {
+      const cleaned = part
+        // Strip leading bullets, numbering like "1.", "12)", "3 -", "#4", "•", "-", "*"
+        .replace(/^\s*(?:#?\d+\s*[.):\-–—]\s*|[•●▪▫◦\-–—*]+\s*)+/, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (cleaned.length >= 2) {
+        rawChunks.push(cleaned);
+      }
+    }
+  }
+
+  const seenInBatch = new Set<string>();
+  const parsed: ParsedBulkGuest[] = [];
+
+  rawChunks.forEach((chunk, idx) => {
+    const normalized = toSmartTitleCase(chunk);
+    const words = normalized.split(' ').filter(Boolean);
+    let firstName = normalized;
+    let lastName = '';
+
+    if (words.length >= 2) {
+      lastName = words[words.length - 1];
+      firstName = words.slice(0, -1).join(' ');
+    }
+
+    const fullKey = `${firstName} ${lastName}`.trim().toLowerCase().replace(/\s+/g, ' ');
+    const inExisting = existingSet.has(fullKey);
+    const inBatch = seenInBatch.has(fullKey);
+    seenInBatch.add(fullKey);
+
+    parsed.push({
+      tempId: `${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+      firstName,
+      lastName,
+      isDuplicate: inExisting || inBatch,
+      duplicateReason: inExisting ? 'existing' : inBatch ? 'batch' : undefined,
+      overrideApproved: false,
+    });
+  });
+
+  return parsed;
 }
 
 async function convertBlobToPng(blob: Blob): Promise<Blob> {
@@ -143,6 +217,124 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
   // Editable Invite Cap State
   const [editingCapRole, setEditingCapRole] = useState<string | null>(null);
   const [editingCapValue, setEditingCapValue] = useState<string>('50');
+
+  // Bulk Manual Guest Add State (Super Admins & Event Coordinators)
+  const [bulkAddOpen, setBulkAddOpen] = useState(false);
+  const [bulkRawText, setBulkRawText] = useState('');
+  const [bulkParsedGuests, setBulkParsedGuests] = useState<ParsedBulkGuest[]>([]);
+  const [bulkSortAZ, setBulkSortAZ] = useState(true);
+  const [bulkGroup, setBulkGroup] = useState('Planner / General');
+  const [bulkNote, setBulkNote] = useState('');
+  const [isSavingBulkGuests, setIsSavingBulkGuests] = useState(false);
+
+  const handleBulkRawTextChange = (text: string) => {
+    setBulkRawText(text);
+    const parsed = parseBulkGuestInput(text, rsvps);
+    if (bulkSortAZ) {
+      parsed.sort((a, b) => `${a.firstName} ${a.lastName}`.localeCompare(`${b.firstName} ${b.lastName}`));
+    }
+    setBulkParsedGuests(parsed);
+  };
+
+  const handleToggleBulkSortAZ = () => {
+    const nextSort = !bulkSortAZ;
+    setBulkSortAZ(nextSort);
+    if (nextSort) {
+      setBulkParsedGuests((prev) =>
+        [...prev].sort((a, b) => `${a.firstName} ${a.lastName}`.localeCompare(`${b.firstName} ${b.lastName}`))
+      );
+    } else {
+      setBulkParsedGuests(parseBulkGuestInput(bulkRawText, rsvps));
+    }
+  };
+
+  const handleRequestDuplicateOverride = (guest: ParsedBulkGuest) => {
+    const fullName = `${guest.firstName} ${guest.lastName}`.trim();
+    if (guest.overrideApproved) {
+      setBulkParsedGuests((prev) =>
+        prev.map((g) => (g.tempId === guest.tempId ? { ...g, overrideApproved: false } : g))
+      );
+      return;
+    }
+
+    setConfirmDialog({
+      isOpen: true,
+      title: 'Duplicate Guest Permission Required',
+      message: `"${fullName}" is already on the ${guest.duplicateReason === 'existing' ? 'existing guest list' : 'pasted list'}. Please confirm you have permission to override this duplicate and add "${fullName}" as a separate guest entry.`,
+      onConfirm: () => {
+        setBulkParsedGuests((prev) =>
+          prev.map((g) => (g.tempId === guest.tempId ? { ...g, overrideApproved: true } : g))
+        );
+      },
+    });
+  };
+
+  const handleBulkUpdateGuestField = (tempId: string, field: 'firstName' | 'lastName', value: string) => {
+    setBulkParsedGuests((prev) => {
+      const existingSet = new Set(
+        rsvps.map((r) => `${(r.firstName || '').trim()} ${(r.lastName || '').trim()}`.trim().toLowerCase().replace(/\s+/g, ' '))
+      );
+      return prev.map((g) => {
+        if (g.tempId !== tempId) return g;
+        const updated = { ...g, [field]: value };
+        const key = `${updated.firstName.trim()} ${updated.lastName.trim()}`.trim().toLowerCase().replace(/\s+/g, ' ');
+        const inExisting = existingSet.has(key);
+        return {
+          ...updated,
+          isDuplicate: inExisting,
+          duplicateReason: inExisting ? 'existing' : undefined,
+          overrideApproved: inExisting ? updated.overrideApproved : false,
+        };
+      });
+    });
+  };
+
+  const handleBulkRemoveGuest = (tempId: string) => {
+    setBulkParsedGuests((prev) => prev.filter((g) => g.tempId !== tempId));
+  };
+
+  const handleSaveBulkGuests = async () => {
+    const toInsert = bulkParsedGuests.filter(
+      (g) => g.firstName.trim() && (!g.isDuplicate || g.overrideApproved)
+    );
+    if (toInsert.length === 0) {
+      onNotify('No Guests to Add', 'Paste at least one new guest name (duplicates are skipped unless explicitly overridden).');
+      return;
+    }
+
+    setIsSavingBulkGuests(true);
+    try {
+      const addedByLabel = currentRoleConfig?.label?.replace(/\s*\(Super Admin\)/i, '') || role || 'Planner';
+      const relationTag = `Manual (${bulkGroup})`;
+      const noteText = bulkNote.trim()
+        ? `${bulkNote.trim()} • Added manually by ${addedByLabel}`
+        : `Added manually by ${addedByLabel}`;
+
+      const inserted = await bulkSaveManualRsvps(
+        toInsert.map((g) => ({
+          firstName: g.firstName.trim(),
+          lastName: g.lastName.trim(),
+          relation: relationTag,
+          message: noteText,
+        }))
+      );
+
+      setRsvps((prev) => [...inserted, ...prev]);
+      setBulkAddOpen(false);
+      setBulkRawText('');
+      setBulkParsedGuests([]);
+      setBulkNote('');
+      onNotify(
+        'Guests Added Successfully',
+        `${inserted.length} guest${inserted.length === 1 ? '' : 's'} added to the Guest List and ready for Check-In.`
+      );
+    } catch (err) {
+      console.error('Failed to bulk add guests:', err);
+      onNotify('Error', 'Could not save manual guests. Please try again.');
+    } finally {
+      setIsSavingBulkGuests(false);
+    }
+  };
 
   // Enforce access point tab restrictions
   useEffect(() => {
@@ -1599,60 +1791,73 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
                       </div>
                     </div>
 
-                    <button
-                      onClick={async () => {
-                        if (rsvps.length === 0) {
-                          onNotify('Export Failed', 'No RSVPs to export');
-                          return;
-                        }
-                        
-                        try {
-                          const XLSX = await import('xlsx');
-                          const wb = XLSX.utils.book_new();
-                          
-                          const formatData = (data: typeof rsvps) => data.map(r => ({
-                            'First Name': r.firstName,
-                            'Last Name': r.lastName,
-                            'Email': r.email || '',
-                            'Attendance': r.attendance === 'yes' ? 'Attending' : 'Declined',
-                            'Check-In Status': r.isCheckedIn ? 'Checked In' : 'Not Checked In',
-                            'Check-In Time': r.checkedInAt ? new Date(r.checkedInAt).toLocaleTimeString() : '',
-                            'Message': r.message || '',
-                            'Submitted At': new Date(r.submittedAt).toLocaleString()
-                          }));
-
-                          if (isSuperAdmin) {
-                            rolesList
-                              .filter(r => r.accessPoint !== 'coordinator')
-                              .forEach(creatorRole => {
-                                const creatorCodes = codes.filter(c => c.created_by === creatorRole.role && c.is_used && c.used_by);
-                                const usedNames = creatorCodes.map(c => c.used_by!.trim().toLowerCase());
-                                const roleRsvps = rsvps.filter(r => usedNames.includes(`${r.firstName.trim()} ${r.lastName.trim()}`.toLowerCase()));
-                                
-                                if (roleRsvps.length > 0) {
-                                  const ws = XLSX.utils.json_to_sheet(formatData(roleRsvps));
-                                  const sheetName = creatorRole.label.replace(/\s*\(Super Admin\)/i, '').replace(/[:\\/?*\[\]]/g, '').slice(0, 31);
-                                  XLSX.utils.book_append_sheet(wb, ws, sheetName);
-                                }
-                              });
-                            
-                            const wsAll = XLSX.utils.json_to_sheet(formatData(rsvps));
-                            XLSX.utils.book_append_sheet(wb, wsAll, 'All RSVPs');
-                          } else {
-                            const ws = XLSX.utils.json_to_sheet(formatData(filteredRsvps));
-                            XLSX.utils.book_append_sheet(wb, ws, 'My Guest List');
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 shrink-0 w-full xl:w-auto mt-4 xl:mt-0">
+                      {(isSuperAdmin || isCoordinator) && (
+                        <button
+                          type="button"
+                          onClick={() => setBulkAddOpen(true)}
+                          className="flex items-center justify-center gap-2 px-5 py-3 bg-brand-goldDark text-white text-xs font-sans uppercase tracking-wider rounded-xl hover:bg-brand-espresso transition-colors font-bold shadow-sm cursor-pointer"
+                        >
+                          <UserPlus className="w-4 h-4" /> + Add Guests
+                        </button>
+                      )}
+                      <button
+                        onClick={async () => {
+                          if (rsvps.length === 0) {
+                            onNotify('Export Failed', 'No RSVPs to export');
+                            return;
                           }
                           
-                          XLSX.writeFile(wb, `Ore_Dara_Wedding_Guestlist_${new Date().toISOString().split('T')[0]}.xlsx`);
-                        } catch (e) {
-                          console.error('Export error:', e);
-                          onNotify('Export Failed', 'There was an error generating the Excel file.');
-                        }
-                      }}
-                      className="flex items-center justify-center gap-2 px-5 py-3 bg-brand-espresso text-brand-goldLight text-xs font-sans uppercase tracking-wider rounded-xl hover:bg-brand-charcoal transition-colors font-bold shrink-0 w-full xl:w-auto mt-4 xl:mt-0"
-                    >
-                      <Download className="w-4 h-4" /> Export Excel
-                    </button>
+                          try {
+                            const XLSX = await import('xlsx');
+                            const wb = XLSX.utils.book_new();
+                            
+                            const formatData = (data: typeof rsvps) => data.map(r => ({
+                              'First Name': r.firstName,
+                              'Last Name': r.lastName,
+                              'Source': r.relation?.startsWith('Manual') ? 'Added Manually' : 'Online RSVP',
+                              'Group / Relation': r.relation || '',
+                              'Email': r.email || '',
+                              'Attendance': r.attendance === 'yes' ? 'Attending' : 'Declined',
+                              'Check-In Status': r.isCheckedIn ? 'Checked In' : 'Not Checked In',
+                              'Check-In Time': r.checkedInAt ? new Date(r.checkedInAt).toLocaleTimeString() : '',
+                              'Message': r.message || '',
+                              'Submitted At': new Date(r.submittedAt).toLocaleString()
+                            }));
+
+                            if (isSuperAdmin) {
+                              rolesList
+                                .filter(r => r.accessPoint !== 'coordinator')
+                                .forEach(creatorRole => {
+                                  const creatorCodes = codes.filter(c => c.created_by === creatorRole.role && c.is_used && c.used_by);
+                                  const usedNames = creatorCodes.map(c => c.used_by!.trim().toLowerCase());
+                                  const roleRsvps = rsvps.filter(r => usedNames.includes(`${r.firstName.trim()} ${r.lastName.trim()}`.toLowerCase()));
+                                  
+                                  if (roleRsvps.length > 0) {
+                                    const ws = XLSX.utils.json_to_sheet(formatData(roleRsvps));
+                                    const sheetName = creatorRole.label.replace(/\s*\(Super Admin\)/i, '').replace(/[:\\/?*\[\]]/g, '').slice(0, 31);
+                                    XLSX.utils.book_append_sheet(wb, ws, sheetName);
+                                  }
+                                });
+                              
+                              const wsAll = XLSX.utils.json_to_sheet(formatData(rsvps));
+                              XLSX.utils.book_append_sheet(wb, wsAll, 'All RSVPs');
+                            } else {
+                              const ws = XLSX.utils.json_to_sheet(formatData(filteredRsvps));
+                              XLSX.utils.book_append_sheet(wb, ws, 'My Guest List');
+                            }
+                            
+                            XLSX.writeFile(wb, `Ore_Dara_Wedding_Guestlist_${new Date().toISOString().split('T')[0]}.xlsx`);
+                          } catch (e) {
+                            console.error('Export error:', e);
+                            onNotify('Export Failed', 'There was an error generating the Excel file.');
+                          }
+                        }}
+                        className="flex items-center justify-center gap-2 px-5 py-3 bg-brand-espresso text-brand-goldLight text-xs font-sans uppercase tracking-wider rounded-xl hover:bg-brand-charcoal transition-colors font-bold shrink-0 cursor-pointer"
+                      >
+                        <Download className="w-4 h-4" /> Export Excel
+                      </button>
+                    </div>
                   </div>
 
                   <div className="overflow-x-auto touch-pan-x touch-pan-y min-h-[300px]" data-lenis-prevent="true">
@@ -1682,7 +1887,14 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
                                 {index + 1}
                               </td>
                               <td className="p-4 sm:p-6 font-semibold whitespace-nowrap text-sm sm:text-base">
-                                {rsvp.firstName} {rsvp.lastName}
+                                <div className="flex flex-col items-start gap-1">
+                                  <span>{rsvp.firstName} {rsvp.lastName}</span>
+                                  {rsvp.relation?.startsWith('Manual') && (
+                                    <span className="px-2 py-0.5 rounded-full text-[10px] font-sans font-bold uppercase tracking-wider bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                      Added Manually{rsvp.relation.includes('(') ? ` • ${rsvp.relation.slice(rsvp.relation.indexOf('(') + 1, -1)}` : ''}
+                                    </span>
+                                  )}
+                                </div>
                               </td>
                               <td className="p-4 sm:p-6">
                                 <span className={`px-3 py-1.5 rounded-full text-xs font-bold uppercase tracking-wider ${
@@ -1695,15 +1907,19 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
                                 <div className="flex flex-col items-start gap-1">
                                   <button
                                     onClick={() => handleToggleCheckIn(rsvp)}
-                                    className={`px-3 py-1.5 rounded-xl text-xs font-sans font-bold flex items-center gap-1.5 transition-all shadow-sm whitespace-nowrap ${
+                                    className={`px-3.5 py-1.5 rounded-xl text-xs font-sans font-bold flex items-center gap-1.5 transition-all shadow-sm whitespace-nowrap cursor-pointer ${
                                       rsvp.isCheckedIn
-                                        ? 'bg-emerald-600 text-white hover:bg-emerald-700'
-                                        : 'bg-brand-sand/40 hover:bg-emerald-100 text-brand-espresso hover:text-emerald-900 border border-brand-sand/60'
+                                        ? 'bg-emerald-600 text-white hover:bg-emerald-700 border border-emerald-600'
+                                        : 'bg-white hover:bg-emerald-50 text-brand-espresso hover:text-emerald-900 border-2 border-brand-sand hover:border-emerald-400'
                                     }`}
-                                    title={rsvp.isCheckedIn ? 'Click to mark as not arrived' : 'Click to check in guest'}
+                                    title={rsvp.isCheckedIn ? 'Tap to undo check-in' : 'Tap to check in guest'}
                                   >
-                                    <Check className={`w-3.5 h-3.5 ${rsvp.isCheckedIn ? 'text-white' : 'text-emerald-700'}`} />
-                                    <span>{rsvp.isCheckedIn ? 'Checked In' : 'Check In'}</span>
+                                    {rsvp.isCheckedIn ? (
+                                      <Check className="w-3.5 h-3.5 text-white shrink-0" />
+                                    ) : (
+                                      <span className="w-3.5 h-3.5 rounded-full border-2 border-brand-muted/50 shrink-0" />
+                                    )}
+                                    <span>{rsvp.isCheckedIn ? 'Checked In' : 'Tap to Check In'}</span>
                                   </button>
                                   {rsvp.isCheckedIn && rsvp.checkedInAt && (
                                     <span className="text-[10px] text-brand-muted font-mono">
@@ -3216,10 +3432,249 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
         </div>
       </div>
 
+      {/* Bulk Add Guests Modal (Super Admins & Event Coordinators) */}
+      <AnimatePresence>
+        {bulkAddOpen && (
+          <div
+            className="fixed inset-0 z-[135] flex items-center justify-center p-3 sm:p-4 bg-brand-espresso/70 backdrop-blur-sm"
+            onClick={(e) => {
+              if (e.target === e.currentTarget && !isSavingBulkGuests) setBulkAddOpen(false);
+            }}
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95, y: 15 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.95, y: 15 }}
+              className="bg-brand-cream rounded-2xl sm:rounded-3xl max-w-2xl w-full shadow-2xl border border-brand-gold/30 text-left relative max-h-[90dvh] flex flex-col overflow-hidden"
+            >
+              {/* Header */}
+              <div className="px-6 py-5 bg-brand-espresso text-brand-cream flex items-center justify-between shrink-0">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-2xl bg-brand-gold/20 text-brand-goldLight flex items-center justify-center shrink-0">
+                    <UserPlus className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="font-serif text-xl sm:text-2xl text-brand-goldLight leading-tight">
+                      Add Guests Manually
+                    </h3>
+                    <p className="text-[11px] text-brand-cream/70 font-sans mt-0.5">
+                      Paste 1 or 30+ names from WhatsApp or Notes — auto-cleaned &amp; arranged!
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => { if (!isSavingBulkGuests) setBulkAddOpen(false); }}
+                  className="p-2 rounded-full bg-white/10 hover:bg-white/20 text-brand-cream transition-colors cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {/* Scrollable Body */}
+              <div className="p-5 sm:p-6 overflow-y-auto space-y-5 flex-1">
+                {/* Paste Box */}
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="text-xs font-sans font-bold uppercase tracking-wider text-brand-espresso">
+                      Paste Guest Names (One per line or comma-separated)
+                    </label>
+                    {bulkRawText && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setBulkRawText('');
+                          setBulkParsedGuests([]);
+                        }}
+                        className="text-[11px] font-sans font-semibold text-rose-600 hover:underline cursor-pointer"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                  <textarea
+                    rows={5}
+                    value={bulkRawText}
+                    onChange={(e) => handleBulkRawTextChange(e.target.value)}
+                    placeholder={`1. Chief Tunde Bakare\n2. Mr & Mrs Adeyemi\n- Dr. Chiamaka Obi\n• Funke Lawson`}
+                    className="w-full p-3.5 rounded-2xl border border-brand-sand bg-white text-sm font-sans text-brand-espresso placeholder:text-brand-muted/50 focus:outline-none focus:border-brand-gold focus:ring-2 focus:ring-brand-gold/20 resize-y"
+                    autoFocus
+                  />
+                  <p className="text-[11px] text-brand-muted font-sans mt-1.5">
+                    Numbers (<span className="font-mono">1.</span>, <span className="font-mono">2)</span>), bullets (<span className="font-mono">•</span>, <span className="font-mono">-</span>), and extra spaces are stripped automatically.
+                  </p>
+                </div>
+
+                {/* Batch Group & Note */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-sans font-bold uppercase tracking-wider text-brand-espresso mb-1">
+                      Added For / Group
+                    </label>
+                    <select
+                      value={bulkGroup}
+                      onChange={(e) => setBulkGroup(e.target.value)}
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-brand-sand bg-white text-xs font-sans font-semibold text-brand-espresso focus:outline-none focus:border-brand-gold"
+                    >
+                      <option value="Planner / General">Planner / General</option>
+                      <option value="Ore">Ore</option>
+                      <option value="Dara">Dara</option>
+                      <option value="Ore's Mum">Ore&apos;s Mum</option>
+                      <option value="Dara's Mum">Dara&apos;s Mum</option>
+                      <option value="Ore's Dad">Ore&apos;s Dad</option>
+                      <option value="VIP / Walk-In">VIP / Walk-In</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-sans font-bold uppercase tracking-wider text-brand-espresso mb-1">
+                      Optional Note / Table Tag
+                    </label>
+                    <input
+                      type="text"
+                      value={bulkNote}
+                      onChange={(e) => setBulkNote(e.target.value)}
+                      placeholder="e.g. VIP Table 3, Parent Reserve"
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-brand-sand bg-white text-xs font-sans text-brand-espresso placeholder:text-brand-muted/50 focus:outline-none focus:border-brand-gold"
+                    />
+                  </div>
+                </div>
+
+                {/* Live Arranged Preview */}
+                {bulkParsedGuests.length > 0 && (() => {
+                  const readyCount = bulkParsedGuests.filter((g) => g.firstName.trim() && (!g.isDuplicate || g.overrideApproved)).length;
+                  const skippedDupes = bulkParsedGuests.filter((g) => g.isDuplicate && !g.overrideApproved).length;
+
+                  return (
+                    <div className="bg-white rounded-2xl border border-brand-sand/60 overflow-hidden">
+                      <div className="px-4 py-3 bg-brand-ivory/80 border-b border-brand-sand/40 flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-xs font-sans font-bold text-brand-espresso">
+                            Preview ({bulkParsedGuests.length} detected)
+                          </span>
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">
+                            {readyCount} ready
+                          </span>
+                          {skippedDupes > 0 && (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800">
+                              {skippedDupes} duplicate{skippedDupes > 1 ? 's' : ''} auto-skipped
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleToggleBulkSortAZ}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-sans font-bold border transition-colors cursor-pointer ${
+                            bulkSortAZ
+                              ? 'bg-brand-espresso text-brand-goldLight border-brand-espresso'
+                              : 'bg-white text-brand-muted border-brand-sand hover:text-brand-espresso'
+                          }`}
+                        >
+                          {bulkSortAZ ? 'Sorted A–Z ✓' : 'Sort A–Z'}
+                        </button>
+                      </div>
+
+                      <div className="max-h-60 overflow-y-auto divide-y divide-brand-sand/30">
+                        {bulkParsedGuests.map((g, i) => {
+                          const isSkipped = g.isDuplicate && !g.overrideApproved;
+                          return (
+                            <div
+                              key={g.tempId}
+                              className={`px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center gap-2 ${
+                                isSkipped ? 'bg-amber-50/70' : 'bg-white'
+                              }`}
+                            >
+                              <span className="text-[11px] font-mono text-brand-muted w-6 shrink-0 hidden sm:inline">
+                                {i + 1}.
+                              </span>
+                              <div className="flex-1 grid grid-cols-2 gap-2">
+                                <input
+                                  type="text"
+                                  value={g.firstName}
+                                  onChange={(e) => handleBulkUpdateGuestField(g.tempId, 'firstName', e.target.value)}
+                                  placeholder="First Name"
+                                  className={`px-2.5 py-1.5 rounded-lg border text-xs font-sans font-semibold focus:outline-none focus:border-brand-gold ${
+                                    isSkipped ? 'border-amber-300 bg-white/70 text-brand-muted line-through' : 'border-brand-sand/60 bg-brand-ivory/40 text-brand-espresso'
+                                  }`}
+                                />
+                                <input
+                                  type="text"
+                                  value={g.lastName}
+                                  onChange={(e) => handleBulkUpdateGuestField(g.tempId, 'lastName', e.target.value)}
+                                  placeholder="Last Name"
+                                  className={`px-2.5 py-1.5 rounded-lg border text-xs font-sans font-semibold focus:outline-none focus:border-brand-gold ${
+                                    isSkipped ? 'border-amber-300 bg-white/70 text-brand-muted line-through' : 'border-brand-sand/60 bg-brand-ivory/40 text-brand-espresso'
+                                  }`}
+                                />
+                              </div>
+                              <div className="flex items-center justify-between sm:justify-end gap-1.5 shrink-0">
+                                {g.isDuplicate && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRequestDuplicateOverride(g)}
+                                    className={`px-2 py-1 rounded-lg text-[10px] font-sans font-bold border transition-colors cursor-pointer ${
+                                      g.overrideApproved
+                                        ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                                        : 'bg-amber-100 hover:bg-amber-200 text-amber-900 border-amber-300'
+                                    }`}
+                                    title={g.overrideApproved ? 'Override approved — click to skip again' : 'Duplicate detected — click to request override permission'}
+                                  >
+                                    {g.overrideApproved ? 'Override Approved ✓' : 'Duplicate • Override?'}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => handleBulkRemoveGuest(g.tempId)}
+                                  className="p-1.5 text-brand-muted hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
+                                  title="Remove from batch"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })()}
+              </div>
+
+              {/* Footer */}
+              <div className="px-5 sm:px-6 py-4 bg-white border-t border-brand-sand/40 flex items-center justify-end gap-3 shrink-0">
+                <button
+                  type="button"
+                  disabled={isSavingBulkGuests}
+                  onClick={() => setBulkAddOpen(false)}
+                  className="px-5 py-2.5 rounded-xl border border-brand-sand text-brand-muted hover:text-brand-espresso text-xs font-sans font-bold uppercase tracking-wider transition-colors cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    isSavingBulkGuests ||
+                    bulkParsedGuests.filter((g) => g.firstName.trim() && (!g.isDuplicate || g.overrideApproved)).length === 0
+                  }
+                  onClick={handleSaveBulkGuests}
+                  className="px-6 py-2.5 rounded-xl bg-brand-espresso hover:bg-brand-charcoal text-brand-goldLight text-xs font-sans font-bold uppercase tracking-wider transition-all shadow-md disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2 cursor-pointer"
+                >
+                  <UserPlus className="w-4 h-4" />
+                  <span>
+                    {isSavingBulkGuests
+                      ? 'Adding Guests...'
+                      : `Add ${bulkParsedGuests.filter((g) => g.firstName.trim() && (!g.isDuplicate || g.overrideApproved)).length} Guest(s) to List`}
+                  </span>
+                </button>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
       {/* Confirmation Dialog Overlay */}
       <AnimatePresence>
         {confirmDialog?.isOpen && (
-          <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-brand-espresso/40 backdrop-blur-sm">
+          <div className="fixed inset-0 z-[160] flex items-center justify-center p-4 bg-brand-espresso/50 backdrop-blur-sm">
             <motion.div
               initial={{ opacity: 0, scale: 0.95, y: 10 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}

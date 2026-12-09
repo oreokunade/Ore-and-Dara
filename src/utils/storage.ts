@@ -122,6 +122,49 @@ export async function deleteRsvp(id: string): Promise<void> {
   }
 }
 
+export async function bulkSaveManualRsvps(
+  entries: Array<{ firstName: string; lastName: string; relation: string; message?: string }>
+): Promise<RsvpSubmission[]> {
+  if (!entries.length) return [];
+
+  const rows = entries.map((e) => {
+    const fn = e.firstName.trim();
+    const ln = e.lastName.trim();
+    return {
+      first_name: fn,
+      last_name: ln,
+      full_name: `${fn} ${ln}`.trim(),
+      email: '',
+      attendance: 'yes',
+      relation: e.relation,
+      message: e.message?.trim() || '',
+    };
+  });
+
+  const mapInserted = (data: any[]): RsvpSubmission[] =>
+    (data || []).map((row: any) => ({
+      id: row.id,
+      firstName: row.first_name || '',
+      lastName: row.last_name || '',
+      email: row.email || undefined,
+      attendance: (row.attendance as 'yes' | 'no') || 'yes',
+      relation: row.relation,
+      message: row.message,
+      submittedAt: row.created_at || new Date().toISOString(),
+      isCheckedIn: false,
+    }));
+
+  try {
+    const data = await adminDb('bulkInsertRsvps', { rows });
+    return mapInserted(data || []);
+  } catch (err) {
+    console.warn('adminDb bulkInsertRsvps failed, using direct Supabase fallback:', err);
+    const { data, error } = await supabase.from('rsvps').insert(rows).select();
+    if (error) throw error;
+    return mapInserted(data || []);
+  }
+}
+
 export function getUserActiveRsvp(): RsvpSubmission | null {
   try {
     const raw = localStorage.getItem(USER_RSVP_KEY);

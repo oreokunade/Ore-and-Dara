@@ -139,6 +139,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     switch (action) {
       case 'getStoredRsvps':
         return client.from('rsvps').select('*').order('created_at', { ascending: false });
+      case 'bulkInsertRsvps':
+        return client.from('rsvps').insert(payload.rows).select();
       case 'deleteRsvp':
         return client.from('rsvps').delete().eq('id', payload.id);
       case 'getStoredGiftPledgesAdmin':
