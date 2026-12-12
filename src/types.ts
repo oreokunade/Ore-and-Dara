@@ -9,6 +9,7 @@ export interface RsvpSubmission {
   submittedAt: string;
   isCheckedIn?: boolean;
   checkedInAt?: string;
+  category?: string;
 }
 
 export interface AdminRoleConfig {

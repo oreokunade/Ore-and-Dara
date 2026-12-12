@@ -56,6 +56,7 @@ export async function getStoredRsvps(): Promise<RsvpSubmission[]> {
       submittedAt: row.created_at,
       isCheckedIn: Boolean(checkIn?.isCheckedIn),
       checkedInAt: checkIn?.checkedInAt,
+      category: meta.guestCategories?.[row.id] || undefined,
     };
   };
 
@@ -1333,6 +1334,8 @@ export interface CloudAdminConfig {
 export interface CloudAdminMeta {
   checkIns: Record<string, { isCheckedIn: boolean; checkedInAt?: string }>;
   recipients: Record<string, string>;
+  guestCategories?: Record<string, string>;
+  customCategories?: string[];
 }
 
 const DEFAULT_ADMIN_CONFIG: CloudAdminConfig = {
@@ -1345,6 +1348,8 @@ const DEFAULT_ADMIN_CONFIG: CloudAdminConfig = {
 const DEFAULT_ADMIN_META: CloudAdminMeta = {
   checkIns: {},
   recipients: {},
+  guestCategories: {},
+  customCategories: [],
 };
 
 function readLocalJson<T>(key: string, fallback: T): T {
@@ -1507,6 +1512,8 @@ export async function getAdminMetaFromCloud(forceRefresh = false): Promise<Cloud
         const meta: CloudAdminMeta = {
           checkIns: parsed.checkIns || {},
           recipients: parsed.recipients || {},
+          guestCategories: parsed.guestCategories || {},
+          customCategories: Array.isArray(parsed.customCategories) ? parsed.customCategories : [],
         };
         cachedAdminMeta = { data: meta, fetchedAt: Date.now() };
         try { localStorage.setItem(LOCAL_ADMIN_META_KEY, JSON.stringify(meta)); } catch {}
@@ -1567,4 +1574,45 @@ export async function assignInviteCode(codeId: string, assignedTo?: string): Pro
     delete meta.recipients[codeId];
   }
   await saveAdminMetaToCloud(meta);
+}
+
+export async function setRsvpCategory(rsvpId: string, category: string): Promise<void> {
+  const meta = await getAdminMetaFromCloud();
+  const nextCategories = { ...(meta.guestCategories || {}) };
+  const trimmed = category.trim();
+  if (trimmed) {
+    nextCategories[rsvpId] = trimmed;
+  } else {
+    delete nextCategories[rsvpId];
+  }
+  await saveAdminMetaToCloud({ ...meta, guestCategories: nextCategories });
+}
+
+export async function bulkSetRsvpCategory(rsvpIds: string[], category: string): Promise<void> {
+  if (!rsvpIds.length || !category.trim()) return;
+  const meta = await getAdminMetaFromCloud();
+  const nextCategories = { ...(meta.guestCategories || {}) };
+  const trimmed = category.trim();
+  for (const id of rsvpIds) {
+    nextCategories[id] = trimmed;
+  }
+  await saveAdminMetaToCloud({ ...meta, guestCategories: nextCategories });
+}
+
+export async function getCustomGuestCategories(): Promise<string[]> {
+  const meta = await getAdminMetaFromCloud();
+  return meta.customCategories || [];
+}
+
+export async function addCustomGuestCategory(categoryName: string): Promise<string[]> {
+  const trimmed = categoryName.trim();
+  if (!trimmed) return getCustomGuestCategories();
+  const meta = await getAdminMetaFromCloud();
+  const existing = meta.customCategories || [];
+  if (!existing.some(c => c.toLowerCase() === trimmed.toLowerCase())) {
+    const updated = [...existing, trimmed];
+    await saveAdminMetaToCloud({ ...meta, customCategories: updated });
+    return updated;
+  }
+  return existing;
 }

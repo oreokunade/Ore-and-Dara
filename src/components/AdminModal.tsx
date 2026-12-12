@@ -8,7 +8,8 @@ import {
   getStoredWishlistItems, saveWishlistItem, deleteWishlistItem, updateWishlistItem,
   getStoredReminders, deleteReservation,
   getStoredInvitationPosters, getLocalInvitationPosters, saveStoredInvitationPosters, uploadInvitationPoster, InvitationPostersConfig, DEFAULT_POSTERS, DEFAULT_INVITATION_MESSAGES, formatInviteMessage,
-  toggleRsvpCheckIn, getMergedAdminRoles, saveAdminPin, addCustomAdminRole, removeCustomAdminRole, updateAdminRoleCodeLimit
+  toggleRsvpCheckIn, getMergedAdminRoles, saveAdminPin, addCustomAdminRole, removeCustomAdminRole, updateAdminRoleCodeLimit,
+  setRsvpCategory, bulkSetRsvpCategory, getCustomGuestCategories, addCustomGuestCategory
 } from '../utils/storage';
 import { sendReservationReminderEmail } from '../utils/email';
 import { RsvpSubmission, GiftPledge, WishlistItem, GiftReminder, AdminRoleConfig } from '../types';
@@ -45,6 +46,15 @@ async function fetchPosterBlob(url: string): Promise<Blob> {
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.blob();
 }
+
+const DEFAULT_GUEST_CATEGORIES: string[] = [
+  'Groomsmen',
+  "Groom's VIP",
+  'CCI (General)',
+  'CCI (Social Media)',
+  'Covenant University (General)',
+  'Covenant University (Chemical Engineering)',
+];
 
 interface ParsedBulkGuest {
   tempId: string;
@@ -224,8 +234,50 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
   const [bulkParsedGuests, setBulkParsedGuests] = useState<ParsedBulkGuest[]>([]);
   const [bulkSortAZ, setBulkSortAZ] = useState(true);
   const [bulkGroup, setBulkGroup] = useState('Planner / General');
+  const [bulkCategory, setBulkCategory] = useState('');
   const [bulkNote, setBulkNote] = useState('');
   const [isSavingBulkGuests, setIsSavingBulkGuests] = useState(false);
+
+  // Guest Category State
+  const [customCategories, setCustomCategories] = useState<string[]>([]);
+  const [rsvpCategoryFilter, setRsvpCategoryFilter] = useState<string>('all');
+  const [isAddingCategory, setIsAddingCategory] = useState(false);
+  const [newCategoryDraft, setNewCategoryDraft] = useState('');
+
+  const allGuestCategories = useMemo(() => {
+    const merged = [...DEFAULT_GUEST_CATEGORIES];
+    for (const c of customCategories) {
+      if (!merged.some(m => m.toLowerCase() === c.toLowerCase())) {
+        merged.push(c);
+      }
+    }
+    return merged;
+  }, [customCategories]);
+
+  const handleSetGuestCategory = async (rsvp: RsvpSubmission, category: string) => {
+    const trimmed = category.trim();
+    setRsvps(prev => prev.map(r => r.id === rsvp.id ? { ...r, category: trimmed || undefined } : r));
+    try {
+      await setRsvpCategory(rsvp.id, trimmed);
+    } catch {
+      onNotify('Error', 'Failed to save guest category.');
+    }
+  };
+
+  const handleAddCustomCategory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = newCategoryDraft.trim();
+    if (!trimmed) return;
+    try {
+      const updated = await addCustomGuestCategory(trimmed);
+      setCustomCategories(updated);
+      setNewCategoryDraft('');
+      setIsAddingCategory(false);
+      onNotify('Category Added', `"${trimmed}" is now available for all guests.`);
+    } catch {
+      onNotify('Error', 'Failed to add category.');
+    }
+  };
 
   const handleBulkRawTextChange = (text: string) => {
     setBulkRawText(text);
@@ -319,10 +371,16 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
         }))
       );
 
+      if (bulkCategory.trim() && inserted.length > 0) {
+        await bulkSetRsvpCategory(inserted.map(i => i.id), bulkCategory.trim());
+        inserted.forEach(i => { i.category = bulkCategory.trim(); });
+      }
+
       setRsvps((prev) => [...inserted, ...prev]);
       setBulkAddOpen(false);
       setBulkRawText('');
       setBulkParsedGuests([]);
+      setBulkCategory('');
       setBulkNote('');
       onNotify(
         'Guests Added Successfully',
@@ -451,11 +509,12 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
           const effectiveSuper = effectiveAccess === 'super' || Boolean(matchedRole?.isMaster) || ['ore', 'dara'].includes((role || '').toLowerCase());
           const effectiveCoordinator = effectiveAccess === 'coordinator';
 
-          // Refresh cloud roles in parallel in background
+          // Refresh cloud roles & custom categories in parallel in background
           getMergedAdminRoles().then(mergedRoles => {
             setRolesList(mergedRoles);
             onAdminRolesChange?.(mergedRoles);
           }).catch(() => {});
+          getCustomGuestCategories().then(cats => setCustomCategories(cats)).catch(() => {});
 
           if (effectiveSuper) {
             const [loadedRsvps, loadedPledges, loadedCodes, loadedItems, loadedReservations, loadedPosters] = await Promise.all([
@@ -546,16 +605,22 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
     } else if (rsvpAttendanceFilter === 'declined') {
       result = result.filter(r => r.attendance === 'no');
     }
+    if (rsvpCategoryFilter === 'uncategorized') {
+      result = result.filter(r => !r.category);
+    } else if (rsvpCategoryFilter !== 'all') {
+      result = result.filter(r => r.category === rsvpCategoryFilter);
+    }
     if (guestSearchQuery.trim()) {
       const q = guestSearchQuery.trim().toLowerCase();
       result = result.filter(r =>
         `${r.firstName} ${r.lastName}`.toLowerCase().includes(q) ||
         (r.email && r.email.toLowerCase().includes(q)) ||
+        (r.category && r.category.toLowerCase().includes(q)) ||
         (r.message && r.message.toLowerCase().includes(q))
       );
     }
     return result;
-  }, [rsvps, creatorFilter, isSuperAdmin, codes, rsvpAttendanceFilter, guestSearchQuery]);
+  }, [rsvps, creatorFilter, isSuperAdmin, codes, rsvpAttendanceFilter, rsvpCategoryFilter, guestSearchQuery]);
 
   const [codeStatusFilter, setCodeStatusFilter] = useState<'all' | 'available' | 'shared' | 'used'>('all');
 
@@ -1766,6 +1831,83 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
                           ))}
                         </div>
 
+                        {/* Guest Category Filter Pills */}
+                        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-1 shrink-0 -mx-1 px-1">
+                          <div className="flex items-center gap-1.5 px-2.5 py-1.5 bg-brand-sand/30 rounded-xl text-brand-muted text-[11px] font-bold uppercase tracking-wider shrink-0">
+                            <Filter className="w-3 h-3" /> Category
+                          </div>
+                          <button
+                            onClick={() => setRsvpCategoryFilter('all')}
+                            className={`px-3 py-1.5 rounded-xl text-xs font-sans font-bold transition-all border shrink-0 whitespace-nowrap cursor-pointer ${
+                              rsvpCategoryFilter === 'all'
+                                ? 'bg-brand-espresso text-brand-goldLight border-brand-espresso shadow-sm'
+                                : 'bg-white text-brand-muted border-brand-sand/50 hover:bg-brand-sand/30'
+                            }`}
+                          >
+                            All
+                          </button>
+                          <button
+                            onClick={() => setRsvpCategoryFilter('uncategorized')}
+                            className={`px-3 py-1.5 rounded-xl text-xs font-sans font-bold transition-all border shrink-0 whitespace-nowrap cursor-pointer ${
+                              rsvpCategoryFilter === 'uncategorized'
+                                ? 'bg-slate-700 text-white border-slate-700 shadow-sm'
+                                : 'bg-white text-brand-muted border-brand-sand/50 hover:bg-brand-sand/30'
+                            }`}
+                          >
+                            Uncategorized ({rsvps.filter(r => !r.category).length})
+                          </button>
+                          {allGuestCategories.map((cat) => {
+                            const count = rsvps.filter(r => r.category === cat).length;
+                            return (
+                              <button
+                                key={cat}
+                                onClick={() => setRsvpCategoryFilter(rsvpCategoryFilter === cat ? 'all' : cat)}
+                                className={`px-3 py-1.5 rounded-xl text-xs font-sans font-bold transition-all border shrink-0 whitespace-nowrap cursor-pointer ${
+                                  rsvpCategoryFilter === cat
+                                    ? 'bg-brand-goldDark text-white border-brand-goldDark shadow-sm'
+                                    : 'bg-white text-brand-espresso border-brand-sand/60 hover:bg-brand-cream/60'
+                                }`}
+                              >
+                                {cat} ({count})
+                              </button>
+                            );
+                          })}
+                          {isAddingCategory ? (
+                            <form onSubmit={handleAddCustomCategory} className="flex items-center gap-1 shrink-0">
+                              <input
+                                type="text"
+                                autoFocus
+                                value={newCategoryDraft}
+                                onChange={(e) => setNewCategoryDraft(e.target.value)}
+                                placeholder="New category..."
+                                className="px-2.5 py-1 text-xs rounded-lg border border-brand-goldDark bg-white text-brand-espresso w-32 focus:outline-none"
+                              />
+                              <button
+                                type="submit"
+                                className="p-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 cursor-pointer"
+                                title="Save category"
+                              >
+                                <Check className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => { setIsAddingCategory(false); setNewCategoryDraft(''); }}
+                                className="p-1.5 rounded-lg bg-brand-sand/40 text-brand-muted hover:text-brand-espresso cursor-pointer"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </form>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setIsAddingCategory(true)}
+                              className="px-2.5 py-1.5 rounded-xl text-xs font-sans font-bold text-brand-goldDark border border-dashed border-brand-gold/70 hover:bg-brand-gold/10 shrink-0 whitespace-nowrap flex items-center gap-1 cursor-pointer"
+                            >
+                              <Plus className="w-3 h-3" /> New Category
+                            </button>
+                          )}
+                        </div>
+
                         {/* Creator Filter for Super Admin */}
                         {isSuperAdmin && (
                           <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
@@ -1836,6 +1978,7 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
                             const formatData = (data: typeof rsvps) => data.map(r => ({
                               'First Name': r.firstName,
                               'Last Name': r.lastName,
+                              'Category': r.category || 'Uncategorized',
                               'Source': r.relation?.startsWith('Manual') ? 'Added Manually' : 'Online RSVP',
                               'Group / Relation': r.relation || '',
                               'Email': r.email || '',
@@ -1962,6 +2105,27 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
                               </button>
                             </div>
 
+                            {/* 1-Tap Category Picker (Mobile) */}
+                            <div className="flex items-center gap-2">
+                              <span className="text-[10px] font-sans font-bold uppercase tracking-wider text-brand-muted shrink-0">
+                                Category:
+                              </span>
+                              <select
+                                value={rsvp.category || ''}
+                                onChange={(e) => handleSetGuestCategory(rsvp, e.target.value)}
+                                className={`flex-1 px-2.5 py-1.5 rounded-xl text-xs font-sans font-semibold border focus:outline-none focus:border-brand-gold cursor-pointer ${
+                                  rsvp.category
+                                    ? 'bg-brand-gold/15 border-brand-gold/40 text-brand-espresso'
+                                    : 'bg-brand-ivory/60 border-brand-sand/60 text-brand-muted'
+                                }`}
+                              >
+                                <option value="">Uncategorized</option>
+                                {allGuestCategories.map((cat) => (
+                                  <option key={cat} value={cat}>{cat}</option>
+                                ))}
+                              </select>
+                            </div>
+
                             {/* Contact / Note */}
                             {(rsvp.email || rsvp.message) && (
                               <div className="space-y-1.5 text-xs text-brand-muted">
@@ -2025,6 +2189,7 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
                         <tr className="bg-brand-cream/30 text-xs uppercase tracking-widest font-sans text-brand-muted border-b border-brand-sand/30">
                           <th className="p-4 sm:p-6 font-semibold w-14 text-center text-brand-muted">#</th>
                           <th className="p-4 sm:p-6 font-semibold">Guest Name</th>
+                          <th className="p-4 sm:p-6 font-semibold">Category</th>
                           <th className="p-4 sm:p-6 font-semibold">Status</th>
                           <th className="p-4 sm:p-6 font-semibold">Day-Of Check-In</th>
                           <th className="p-4 sm:p-6 font-semibold">Contact / Message</th>
@@ -2035,7 +2200,7 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
                       <tbody className="text-sm font-sans text-brand-espresso">
                         {filteredRsvps.length === 0 ? (
                           <tr>
-                            <td colSpan={7} className="p-12 text-center text-brand-muted text-base">
+                            <td colSpan={8} className="p-12 text-center text-brand-muted text-base">
                               {rsvps.length > 0 ? 'No guests found for this filter.' : 'No RSVPs received yet.'}
                             </td>
                           </tr>
@@ -2054,6 +2219,22 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
                                     </span>
                                   )}
                                 </div>
+                              </td>
+                              <td className="p-4 sm:p-6">
+                                <select
+                                  value={rsvp.category || ''}
+                                  onChange={(e) => handleSetGuestCategory(rsvp, e.target.value)}
+                                  className={`px-3 py-1.5 rounded-xl text-xs font-sans font-semibold border focus:outline-none focus:border-brand-gold cursor-pointer max-w-[200px] ${
+                                    rsvp.category
+                                      ? 'bg-brand-gold/15 border-brand-gold/40 text-brand-espresso'
+                                      : 'bg-white border-brand-sand/60 text-brand-muted'
+                                  }`}
+                                >
+                                  <option value="">Uncategorized</option>
+                                  {allGuestCategories.map((cat) => (
+                                    <option key={cat} value={cat}>{cat}</option>
+                                  ))}
+                                </select>
                               </td>
                               <td className="p-4 sm:p-6">
                                 <span className={`px-3 py-1.5 rounded-full text-xs font-bold uppercase tracking-wider ${
@@ -3677,8 +3858,8 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
                   </p>
                 </div>
 
-                {/* Batch Group & Note */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {/* Batch Group, Category & Note */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div>
                     <label className="block text-[11px] font-sans font-bold uppercase tracking-wider text-brand-espresso mb-1">
                       Added For / Group
@@ -3699,13 +3880,28 @@ export const AdminModal: FC<AdminDashboardProps> = ({ isOpen, onClose, onNotify,
                   </div>
                   <div>
                     <label className="block text-[11px] font-sans font-bold uppercase tracking-wider text-brand-espresso mb-1">
+                      Guest Category
+                    </label>
+                    <select
+                      value={bulkCategory}
+                      onChange={(e) => setBulkCategory(e.target.value)}
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-brand-sand bg-white text-xs font-sans font-semibold text-brand-espresso focus:outline-none focus:border-brand-gold"
+                    >
+                      <option value="">Uncategorized</option>
+                      {allGuestCategories.map((cat) => (
+                        <option key={cat} value={cat}>{cat}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-sans font-bold uppercase tracking-wider text-brand-espresso mb-1">
                       Optional Note / Table Tag
                     </label>
                     <input
                       type="text"
                       value={bulkNote}
                       onChange={(e) => setBulkNote(e.target.value)}
-                      placeholder="e.g. VIP Table 3, Parent Reserve"
+                      placeholder="e.g. VIP Table 3"
                       className="w-full px-3.5 py-2.5 rounded-xl border border-brand-sand bg-white text-xs font-sans text-brand-espresso placeholder:text-brand-muted/50 focus:outline-none focus:border-brand-gold"
                     />
                   </div>
